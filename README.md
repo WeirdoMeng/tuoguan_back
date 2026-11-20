@@ -1,0 +1,83 @@
+# 托管小程序后端
+
+这个项目运行在自己的服务器上。小程序用 `wx.login` 获取一次性登录码，服务端向微信换取 OpenID。业务接口、数据库和图片由本项目处理。微信小程序码仍通过微信官方接口生成。
+
+## Mac 本机联调
+
+在后端目录执行 `npm ci`，然后运行 `npm run dev`。微信开发者工具的模拟器会访问 `http://127.0.0.1:3000`，前端的 `apiOrigin` 保持为空即可。涉及本机 HTTP 时，在开发者工具的本地设置中启用开发环境跳过域名校验。 [微信网络文档](https://developers.weixin.qq.com/miniprogram/dev/framework/ability/network.html)
+
+开发服务默认监听本机回环地址，使用独立测试数据和教师测试身份。停止服务后可用 `npm run dev -- parent` 切换成家长，切换后在工具里重新编译小程序。需要对接真实微信身份和发码时，配置有效的本机 `.env` 并运行 `npm start`。手机体验版和正式版通过已配置的 HTTPS 域名连接。
+
+## 同一 Wi-Fi 的真机调试
+
+让手机和 Mac 连接同一 Wi-Fi，先在后端 `.env` 配置当前小程序的 `WX_APPID` 和 `WX_APP_SECRET`。在后端目录用 `npm run dev -- --lan <Mac 的私有 IPv4>` 启动服务，再在另一个终端运行 `npm run dev:link -- <同一个 IPv4>`。例如 WLAN 接口是 `en0` 时，可用 `ipconfig getifaddr en0` 查地址。每次重启 Wi-Fi 服务后重新运行 `dev:link`，更新开发者工具私有编译配置中的联调凭据。
+
+在工具栏的编译模式下拉选择「本地真机联调」，重新点击「真机调试」并用手机扫新码。该模式使用本地测试数据和真实微信身份，未绑定的微信号进入扫码登记页面。此模式只接受开发版的局域网连接，Wi-Fi 服务校验联调凭据，再通过微信换取当前账号身份。如果手机连不上，用其浏览器检查 `http://<Mac 的私有 IPv4>:3000/healthz`，核对同一 Wi-Fi 是否允许设备间访问。 [微信网络文档](https://developers.weixin.qq.com/miniprogram/dev/framework/ability/network.html)
+
+## 网页管理后台
+
+本地在后端目录运行 `npm run admin:dev`。它在 `127.0.0.1:3001` 提供管理接口，与小程序的离线服务共用 `data/dev/tuoguan.sqlite`。在 `tuoguan_web` 执行 `npm ci` 和 `npm run dev`，然后访问 `http://127.0.0.1:5173/`。首次启动生成本机账号和密码，保存在后端 `data/dev/admin-login.txt`。
+
+平台管理员可为机构后台账号分别设置可访问机构和菜单。已有账号默认保留「人员管理」权限。菜单权限修改后，该账号的下一次后台请求使用最新授权。
+
+本机后台读取 `.env` 中的 `WX_APPID` 和 `WX_APP_SECRET`。配置齐全后，「登记码」会生成微信小程序码，可用微信「扫一扫」打开选中的小程序版本。扫码后提交的登记会写入该小程序版本所连接的后端。两项都留空时，本机后台提供联调二维码，需在连接本机后端的开发版小程序内点「扫描机构二维码」识别。
+
+切换发码方式时沿用已有的机构登记码。已停用的码需手动恢复。只有选择「更换」才会替换现有登记码。
+
+部署时在 `tuoguan_web` 执行 `npm ci` 和 `npm run build`，把 `dist` 上传到服务器，并将其绝对路径填入后端 `.env` 的 `ADMIN_WEB_DIR`。在服务器后端目录运行 `npm run admin:init -- <用户名>`，从命令提示的文件中读取登录密码，并把 `ADMIN_USERNAME`、`ADMIN_PASSWORD_HASH` 两行写入 `.env`。重启服务后，在后端 HTTPS 域名下使用 `/admin/` 登录。
+
+## 宝塔部署
+
+1. 在服务器安装 **Node.js 24 LTS**。本项目最低支持 Node.js 22.15，使用 Node 自带的 SQLite。Linux 与 Windows 都可运行。将项目文件上传到宝塔服务器的项目目录，在该目录执行 `npm ci --omit=dev`。
+2. 将 `.env.example` 复制为 `.env`。填写同一微信小程序的 `WX_APPID` 和 `WX_APP_SECRET`，把 `PUBLIC_ORIGIN` 改为面向小程序的实际 HTTPS 根域名。运行 `.env.example` 内的命令生成 `MEDIA_TICKET_KEY`。凭据只保存在服务器。
+3. 在宝塔的 Node 项目管理器或系统服务中使用项目目录作为工作目录，启动命令为 `npm start`。先用 `http://127.0.0.1:3000/healthz` 检查服务。提供商镜像未安装 Node 项目管理器时，也可使用可持续运行的系统服务运行同一命令。
+4. 在宝塔创建 HTTPS 站点，将访问转发到 `http://127.0.0.1:3000`。使用单个 Node 进程。代理允许至少 12 MiB 的请求体，并关闭对 `/api/v1/media/` URL 的访问日志和缓存。图片链接是临时访问凭证。站点的公开文件目录与 `DATA_DIR` 保持分离。
+5. 在微信公众平台把该 HTTPS 域名加入小程序的 `request`、`uploadFile` 和 `downloadFile` 合法域名。然后在小程序项目 `miniprogram/config.js` 填写同一个 `apiOrigin`。开发者工具本机联调可访问 `http://127.0.0.1:3000`，真机应使用已配置的 HTTPS 域名。 [微信网络文档](https://developers.weixin.qq.com/miniprogram/dev/framework/ability/network.html)
+
+Nginx 反向代理时可选用下列配置片段。宝塔已生成同类 `location` 时，在现有规则上调整；Windows 使用 IIS 等代理时，配置同等的反向代理和请求体大小即可。
+
+```nginx
+client_max_body_size 12m;
+
+location /api/v1/media/ {
+    access_log off;
+    proxy_cache off;
+    proxy_pass http://127.0.0.1:3000;
+}
+
+location / {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+```
+
+## 开通机构
+
+用平台管理员账号进入网页后台，新增机构后为机构管理员账号分配管理范围。打开机构的「登记码」后，教师、家长登记码自动生成并显示在卡片上。固定码可以长期使用，也可以停用或更换。取得真实小程序码需要对接微信服务。 [微信小程序码文档](https://developers.weixin.qq.com/miniprogram/dev/server/API/qrcode-link/qr-code/api_getunlimitedqrcode.html)
+
+教师扫码提交资料，审核启用后进入教师端。后台也可以先建教师档案，再在审核时关联到提交申请的微信账号。首次家长登记由机构核对，选定已有学生或核实新生后，后台审核即完成绑定。一位家长可以绑定同机构的多个孩子，一个孩子也可以绑定多位家长。尚未分配的学生在绑定生效时如只有一名启用教师会自动分配，其余由后台处理。
+
+平台管理员可以归档机构。归档后原登记码失效，小程序成员和机构管理员无法访问该机构。原机构编号与业务数据保留。
+
+## 接口
+
+JSON 业务响应格式为 `{ "ok": true, "data": {} }` 或 `{ "ok": false, "error": { "code": "…", "message": "…" } }`。
+
+| 方法与路径 | 用途 |
+| --- | --- |
+| `GET /healthz` | 服务运行检查 |
+| `POST /api/v1/session` | 传 `{code}` 换取应用会话令牌，可带已加入的 `organizationId` 恢复所选机构 |
+| `POST /api/v1/actions` | 传 `{action, …参数}`，支持身份、登记、作业、反馈、动态及学生档案操作 |
+| `POST /api/v1/media` | 表单字段 `file` 上传图片，单张最多 8 MiB，返回 `{id,url}` |
+| `GET /api/v1/media/:ticket` | 通过短时票据读取图片，每次重新检查访问权限 |
+
+业务 POST 使用 `Authorization: Bearer <token>`。机构内操作同时发送 `X-Organization-Id`，由服务端核验会话当前机构。登记使用 `enrollmentInspect`、`enrollmentSubmit` 和 `enrollmentList`。家长读取或提交孩子个人记录时带 `studentId`，后端核验此孩子的绑定关系。餐食、日常和每周菜谱向所属机构的成员开放。
+
+## 数据与验证
+
+默认数据目录为 `data/`，数据库为 `tuoguan.sqlite`，图片在 `media/`。生产环境可把 `DATA_DIR` 设置为独立目录。迁移服务器时备份整个数据目录，使用一致的 SQLite 备份，或停服务后复制目录。应把数据库和图片作为同一份备份保存。新部署从空数据库启动，原云环境的旧记录需另外迁移。
+
+已有 SQLite 库首次启动新版时，会迁移旧家长绑定和小程序负责人身份。原负责人转为普通教师，既有学生档案、老师归属和作业记录继续使用原有标识。网页管理权限由平台管理员分配。建议在升级前备份数据库和图片目录。
+
+`npm test` 使用独立临时数据库和测试图片，微信请求由测试替身提供。生产联调须使用实际 AppID 和正式 HTTPS 域名，验证真机登录、扫码绑定和跨机构访问权限。
