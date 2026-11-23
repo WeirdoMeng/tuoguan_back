@@ -12,7 +12,8 @@
     "admin:dev": "node scripts/admin-dev.js",
     "admin:init": "node scripts/admin-init.js",
     "test": "node --test test/*.test.js",
-    "org:add": "node scripts/add-organization.js"
+    "org:add": "node scripts/add-organization.js",
+    "stories:import": "node scripts/import-stories.js"
   },
   "dependencies": {
     "@napi-rs/canvas": "1.1.1",

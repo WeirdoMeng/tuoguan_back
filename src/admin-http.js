@@ -9,6 +9,7 @@ const { createAdminHomework } = require('./admin-homework');
 const { createFinanceRouter } = require('./admin-finance-http');
 const { createMealContentRouter } = require('./admin-meals-content');
 const { createMealExpenseRouter } = require('./admin-meal-expenses');
+const { createAdminStoryRouter } = require('./story-http');
 const { createAdminTools, maxToolIconBytes } = require('./tools');
 const { personnelMenuKey, financeMenuKey, mealsMenuKey } = require('./admin-menus');
 const { BusinessError } = require('./validation');
@@ -19,7 +20,8 @@ const scopes = ['/organizations/:id/teachers', '/organizations/:id/students'];
 const statuses = {
   FORBIDDEN: 403, NOT_FOUND: 404, ALREADY_EXISTS: 409, ORGANIZATION_EXISTS: 409, CONFLICT: 409,
   QR_AUTH_REQUIRED: 409, QR_GENERATION_FAILED: 502, WECHAT_UNAVAILABLE: 502, QR_NOT_CONFIGURED: 503, MENU_CHANGED: 409,
-  IMAGE_TOO_LARGE: 413,
+  IMAGE_TOO_LARGE: 413, UNAUTHENTICATED: 401, RATE_LIMITED: 429,
+  STORY_MEDIA_TOO_LARGE: 413,
 };
 
 function tokenFrom(req) {
@@ -81,11 +83,12 @@ function createAdminRouter({ store, username, passwordHash, secure, origins, qrC
   });
 
   function platformOnly(req, res, next) {
-    if (req.admin.role !== 'platform') return failure(res, 403, 'FORBIDDEN', '此操作仅向平台管理员开放。');
+    if (req.admin.role !== 'platform') return failure(res, 403, 'FORBIDDEN', '此操作仅向超级管理员开放。');
     next();
   }
 
   const catalogPath = '/tools/catalog';
+  router.use('/stories', platformOnly, createAdminStoryRouter({ store, mediaStorage }));
   router.use(catalogPath, platformOnly);
   router.get(catalogPath, async (_req, res) => success(res, await tools.getCatalog()));
   router.put(catalogPath, toolSettingsJson, async (req, res) => success(res, await tools.saveCatalog(req.body)));
@@ -127,7 +130,7 @@ function createAdminRouter({ store, username, passwordHash, secure, origins, qrC
   const toolsPath = '/organizations/:id/tools';
   router.use(toolsPath, (req, res, next) => {
     if (req.admin.role !== 'platform') {
-      return failure(res, 403, 'TOOLS_FORBIDDEN', '实用工具管理仅向平台管理员开放。');
+      return failure(res, 403, 'TOOLS_FORBIDDEN', '实用工具管理仅向超级管理员开放。');
     }
     next();
   });
@@ -141,6 +144,11 @@ function createAdminRouter({ store, username, passwordHash, secure, origins, qrC
   });
 
   router.get('/session', (req, res) => success(res, req.admin));
+  router.patch('/session/password', json, async (req, res) => {
+    await auth.changePassword(tokenFrom(req), req.body);
+    res.clearCookie(cookieName, cookie);
+    return success(res, null);
+  });
   router.delete('/session', (req, res) => {
     auth.logout(tokenFrom(req));
     res.clearCookie(cookieName, cookie);

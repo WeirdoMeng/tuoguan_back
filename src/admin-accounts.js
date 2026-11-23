@@ -36,13 +36,6 @@ function accountMenuKeys(input, fallback) {
   return [...new Set(input.menuKeys)];
 }
 
-async function passwordHash(value) {
-  if (typeof value !== 'string' || value.length < 12 || value.length > 128) {
-    fail('INVALID_INPUT', '后台密码须为 12–128 个字符');
-  }
-  return hashAdminPassword(value);
-}
-
 function createAdminAccounts(store, platformUsername) {
   async function organizations(value) {
     if (!Array.isArray(value) || value.some((id) => typeof id !== 'string' || !organizationPattern.test(id))) {
@@ -62,19 +55,19 @@ function createAdminAccounts(store, platformUsername) {
     async createAccount(input) {
       const data = accountForm(input);
       const username = accountName(data.username);
-      if (username === platformUsername) fail('ALREADY_EXISTS', '该账号名已被平台管理员使用');
+      if (username === platformUsername) fail('ALREADY_EXISTS', '该账号名已被超级管理员使用');
       const organizationIds = await organizations(data.organizationIds);
       const menuKeys = accountMenuKeys(data, defaultAdminMenuKeys);
       const active = accountActive(data, true);
       const account = await store.createAdminAccount({
-        username, passwordHash: await passwordHash(data.password), organizationIds, menuKeys, active,
+        username, passwordHash: await hashAdminPassword(data.password, '后台密码'), organizationIds, menuKeys, active,
       });
       if (!account) fail('ALREADY_EXISTS', '后台账号已存在');
       return { account: accountView(account) };
     },
     async updateAccount(name, input) {
       const username = accountName(name);
-      if (username === platformUsername) fail('FORBIDDEN', '平台管理员由部署配置管理');
+      if (username === platformUsername) fail('FORBIDDEN', '请在当前账号的「修改密码」中修改超级管理员密码');
       const data = accountForm(input);
       if (Object.hasOwn(data, 'username') && accountName(data.username) !== username) {
         fail('INVALID_INPUT', '后台登录账号创建后固定');
@@ -87,7 +80,7 @@ function createAdminAccounts(store, platformUsername) {
       const active = accountActive(data, current.active);
       const resetPassword = Object.hasOwn(data, 'password');
       const next = await store.updateAdminAccount(username, current.revision, {
-        passwordHash: resetPassword ? await passwordHash(data.password) : current.passwordHash,
+        passwordHash: resetPassword ? await hashAdminPassword(data.password, '后台密码') : current.passwordHash,
         organizationIds,
         menuKeys,
         active,

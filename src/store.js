@@ -7,6 +7,7 @@ const { dirname } = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { defaultAdminMenuKeys } = require('./admin-menus');
 const { recordId } = require('./business-database');
+const { storyToolKey, idiomStoryToolKey } = require('./story-library');
 const { fail } = require('./validation');
 
 const sessionLifetime = 7 * 24 * 60 * 60 * 1000;
@@ -14,6 +15,10 @@ const organizationsFields = 'organization.id, organization.name, organization.ow
 const sessionFields = 'id, openid, organization_id AS organizationId, expires_at AS expiresAt';
 const adminMenuColumn = `menu_keys TEXT NOT NULL DEFAULT '${JSON.stringify(defaultAdminMenuKeys)}'
   CHECK (json_valid(menu_keys) AND json_type(menu_keys) = 'array')`;
+const storyAdEnabledColumn = 'ad_enabled INTEGER NOT NULL DEFAULT 0 CHECK (ad_enabled IN (0, 1))';
+const storyAdProbabilityColumn = 'ad_probability INTEGER NOT NULL DEFAULT 0 CHECK (ad_probability BETWEEN 0 AND 100)';
+const storyToolColumn = `tool_key TEXT NOT NULL DEFAULT '${storyToolKey}' CHECK (tool_key IN ('${storyToolKey}', '${idiomStoryToolKey}'))`;
+const storyTranscriptColumn = "transcript TEXT NOT NULL DEFAULT ''";
 const collections = new Map([
   ['mmw_config', {}],
   ['mmw_accounts', {
@@ -84,6 +89,12 @@ const schema = `
     revision INTEGER NOT NULL
   ) STRICT;
 
+  CREATE TABLE IF NOT EXISTS admin_platform_credentials (
+    username TEXT PRIMARY KEY NOT NULL,
+    password_hash TEXT NOT NULL,
+    auth_version INTEGER NOT NULL CHECK (auth_version > 0)
+  ) STRICT;
+
   CREATE TABLE IF NOT EXISTS organizations (
     id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL,
@@ -104,6 +115,23 @@ const schema = `
     storage_id TEXT NOT NULL,
     mime TEXT NOT NULL CHECK (mime IN ('image/png', 'image/jpeg', 'image/webp'))
   ) STRICT;
+
+  CREATE TABLE IF NOT EXISTS platform_stories (
+    id TEXT PRIMARY KEY NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    sort_order INTEGER NOT NULL CHECK (sort_order BETWEEN 0 AND 999999),
+    published INTEGER NOT NULL CHECK (published IN (0, 1)),
+    cover_id TEXT NOT NULL UNIQUE,
+    cover_mime TEXT NOT NULL CHECK (cover_mime IN ('image/png', 'image/jpeg', 'image/webp')),
+    audio_id TEXT NOT NULL UNIQUE,
+    ${storyAdEnabledColumn},
+    ${storyAdProbabilityColumn},
+    ${storyToolColumn},
+    ${storyTranscriptColumn},
+    revision INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS stories_display_order ON platform_stories (sort_order, id);
 
   CREATE TABLE IF NOT EXISTS documents (
     organization_id TEXT NOT NULL REFERENCES organizations(id),
@@ -214,6 +242,26 @@ function migrateAdminMenuKeys(connection) {
   connection.exec('BEGIN IMMEDIATE');
   try {
     if (!hasMenuKeys()) connection.exec(`ALTER TABLE admin_accounts ADD COLUMN ${adminMenuColumn}`);
+    connection.exec('COMMIT');
+  } catch (error) {
+    connection.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function migrateStoryFields(connection) {
+  const columns = {
+    ad_enabled: storyAdEnabledColumn, ad_probability: storyAdProbabilityColumn,
+    tool_key: storyToolColumn, transcript: storyTranscriptColumn,
+  };
+  function missing() {
+    const existing = new Set(connection.prepare('PRAGMA table_info(platform_stories)').all().map(({ name }) => name));
+    return Object.keys(columns).filter(name => !existing.has(name));
+  }
+  if (!missing().length) return;
+  connection.exec('BEGIN IMMEDIATE');
+  try {
+    for (const name of missing()) connection.exec(`ALTER TABLE platform_stories ADD COLUMN ${columns[name]}`);
     connection.exec('COMMIT');
   } catch (error) {
     connection.exec('ROLLBACK');
@@ -439,6 +487,10 @@ function adminAccount(row) {
   } : null;
 }
 
+function storyRecord(row) {
+  return row ? { ...row, published: row.published === 1, adEnabled: row.adEnabled === 1 } : null;
+}
+
 function tokenHash(token) {
   return createHash('sha256').update(token).digest('hex');
 }
@@ -459,6 +511,8 @@ function openStore({ filename, now = Date.now }) {
     connection.exec(schema);
     migrateOrganizationArchive(connection);
     migrateAdminMenuKeys(connection);
+    migrateStoryFields(connection);
+    connection.exec('CREATE INDEX IF NOT EXISTS stories_by_tool ON platform_stories (tool_key, sort_order, id)');
     migrateMembership(connection, now);
     migratePlatformToolCatalog(connection);
   } catch (error) {
@@ -551,6 +605,13 @@ function openStore({ filename, now = Date.now }) {
     SET password_hash = ?, organization_ids = ?, menu_keys = ?, active = ?, auth_version = ?, revision = revision + 1
     WHERE username = ? AND revision = ? RETURNING *
   `);
+  const readPlatformAdminCredential = connection.prepare(`
+    SELECT password_hash AS passwordHash, auth_version AS authVersion FROM admin_platform_credentials WHERE username = ?
+  `);
+  const writePlatformAdminCredential = connection.prepare(`
+    INSERT INTO admin_platform_credentials (username, password_hash, auth_version) VALUES (?, ?, ?)
+    ON CONFLICT (username) DO UPDATE SET password_hash = excluded.password_hash, auth_version = excluded.auth_version
+  `);
   const readPlatformToolCatalog = connection.prepare('SELECT revision, categories FROM platform_tool_catalog WHERE id = 1');
   const writePlatformToolCatalog = connection.prepare(`
     UPDATE platform_tool_catalog SET revision = revision + 1, categories = ? WHERE id = 1 AND revision = ?
@@ -562,6 +623,30 @@ function openStore({ filename, now = Date.now }) {
   const insertPlatformToolIcon = connection.prepare(`
     INSERT INTO platform_tool_icons (id, storage_organization_id, storage_id, mime) VALUES (?, ?, ?, ?)
   `);
+  const storyFields = `id, tool_key AS toolKey, title, description, transcript, sort_order AS "order", published, cover_id AS coverId,
+    cover_mime AS coverMime, audio_id AS audioId, ad_enabled AS adEnabled, ad_probability AS adProbability, revision`;
+  const storyFilter = `
+    WHERE tool_key = ? AND (? = 0 OR published = 1) AND (instr(lower(title), lower(?)) > 0 OR instr(lower(description), lower(?)) > 0)
+  `;
+  const countStories = connection.prepare(`SELECT count(*) AS total FROM platform_stories ${storyFilter}`);
+  const readStories = connection.prepare(`
+    SELECT ${storyFields} FROM platform_stories ${storyFilter} ORDER BY sort_order, id LIMIT ? OFFSET ?
+  `);
+  const readStory = connection.prepare(`SELECT ${storyFields} FROM platform_stories WHERE id = ? AND tool_key = ?`);
+  const readStoryAsset = connection.prepare(`
+    SELECT ${storyFields} FROM platform_stories WHERE (? = 0 OR published = 1) AND (cover_id = ? OR audio_id = ?)
+  `);
+  const insertStory = connection.prepare(`
+    INSERT INTO platform_stories (id, tool_key, title, description, transcript, sort_order, published, cover_id, cover_mime, audio_id,
+      ad_enabled, ad_probability, revision)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0) ON CONFLICT (id) DO NOTHING RETURNING ${storyFields}
+  `);
+  const updateStory = connection.prepare(`
+    UPDATE platform_stories SET title = ?, description = ?, transcript = ?, sort_order = ?, published = ?, cover_id = ?, cover_mime = ?,
+      audio_id = ?, ad_enabled = ?, ad_probability = ?, revision = revision + 1
+    WHERE id = ? AND tool_key = ? AND revision = ? RETURNING ${storyFields}
+  `);
+  const deleteStory = connection.prepare(`DELETE FROM platform_stories WHERE id = ? AND tool_key = ? RETURNING ${storyFields}`);
 
   const transactionContext = new AsyncLocalStorage();
   let queue = Promise.resolve();
@@ -713,6 +798,24 @@ function openStore({ filename, now = Date.now }) {
     getPlatformToolIcon: (id) => schedule(() => plain(readPlatformToolIcon.get(id))),
     createPlatformToolIcon: (iconId, { organizationId, id, mime }) => schedule(() =>
       insertPlatformToolIcon.run(iconId, organizationId, id, mime)),
+    listStories: ({ keyword, publishedOnly, page, pageSize, toolKey = storyToolKey }) => schedule(() => {
+      const filter = [toolKey, Number(publishedOnly), keyword, keyword];
+      const { total } = countStories.get(...filter);
+      const start = (page - 1) * pageSize;
+      const items = start < total ? readStories.all(...filter, pageSize, start).map(storyRecord) : [];
+      return { items, total, page, pageSize, hasMore: start + pageSize < total };
+    }),
+    findStory: (id, toolKey = storyToolKey) => schedule(() => storyRecord(readStory.get(id, toolKey))),
+    findStoryAsset: (id, publishedOnly) => schedule(() => storyRecord(readStoryAsset.get(Number(publishedOnly), id, id))),
+    createStory: ({ id, toolKey = storyToolKey, title, description, transcript = '', order, published,
+      coverId, coverMime, audioId, adEnabled = false, adProbability = 0 }) => schedule(() =>
+      storyRecord(insertStory.get(id, toolKey, title, description, transcript, order, Number(published), coverId, coverMime, audioId,
+        Number(adEnabled), adProbability))),
+    updateStory: ({ id, toolKey, revision, title, description, transcript, order, published,
+      coverId, coverMime, audioId, adEnabled, adProbability }) => schedule(() =>
+      storyRecord(updateStory.get(title, description, transcript, order, Number(published), coverId, coverMime, audioId,
+        Number(adEnabled), adProbability, id, toolKey, revision))),
+    deleteStory: (id, toolKey = storyToolKey) => schedule(() => storyRecord(deleteStory.get(id, toolKey))),
     createOrganization: ({ id, name, ownerOpenid = '' }) => schedule(() => inTransaction(() => {
       organizationId(id);
       const title = textKey(name, '机构名称', 80).trim();
@@ -782,6 +885,12 @@ function openStore({ filename, now = Date.now }) {
       return adminAccount(writeAdminAccount.get(
         passwordHash, JSON.stringify(organizationIds), JSON.stringify(menuKeys), Number(active), authVersion, username, revision
       ));
+    })),
+    findPlatformAdminCredential: (username) => schedule(() => plain(readPlatformAdminCredential.get(username))),
+    updatePlatformAdminPassword: (username, authVersion, passwordHash) => schedule(() => inTransaction(() => {
+      if ((readPlatformAdminCredential.get(username)?.authVersion ?? 0) !== authVersion) return false;
+      writePlatformAdminCredential.run(username, passwordHash, authVersion + 1);
+      return true;
     })),
     close() {
       if (transactionContext.getStore()?.active) {

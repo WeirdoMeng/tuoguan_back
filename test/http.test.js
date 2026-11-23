@@ -7,6 +7,7 @@ const { mkdtemp, rm } = require('node:fs/promises');
 const { createServer } = require('node:http');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
 const { toBuffer } = require('qrcode');
 const { hashAdminPassword } = require('../src/admin-auth');
@@ -51,6 +52,7 @@ function rejected(result, status, code) {
 
 async function fixture(t, { withAdmin = false, adminQrConfig } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'tuoguan-http-'));
+  const filename = join(directory, 'backend.sqlite');
   const server = createServer();
   const unhandled = [];
   let currentTime = Date.UTC(2026, 10, 19);
@@ -65,7 +67,7 @@ async function fixture(t, { withAdmin = false, adminQrConfig } = {}) {
     }
     assert.deepEqual(unhandled, []);
   });
-  store = openStore({ filename: join(directory, 'backend.sqlite'), now });
+  store = openStore({ filename, now });
   await store.createOrganization(alpha);
   await store.createOrganization(beta);
   const listening = once(server, 'listening');
@@ -96,11 +98,22 @@ async function fixture(t, { withAdmin = false, adminQrConfig } = {}) {
     now,
   });
   const adminLogin = { username: 'fixture-admin', password: randomBytes(24).toString('base64url') };
-  const adminRouter = withAdmin || adminQrConfig ? createAdminRouter({
-    store, username: adminLogin.username, passwordHash: await hashAdminPassword(adminLogin.password),
-    secure: false, origins: [], mediaStorage, now, ...(adminQrConfig || { qrCode: wechat.qrCode }),
-  }) : undefined;
-  server.on('request', createHttpApp({ store, wechat, mediaStorage, adminRouter, now, onError: (error) => unhandled.push(error) }));
+  const passwordHash = withAdmin || adminQrConfig ? await hashAdminPassword(adminLogin.password) : null;
+  function attachApp() {
+    const adminRouter = passwordHash ? createAdminRouter({
+      store, username: adminLogin.username, passwordHash, secure: false, origins: [],
+      mediaStorage, now, ...(adminQrConfig || { qrCode: wechat.qrCode }),
+    }) : undefined;
+    server.on('request', createHttpApp({ store, wechat, mediaStorage, adminRouter, now, onError: (error) => unhandled.push(error) }));
+  }
+  attachApp();
+
+  async function reopenStore() {
+    await store.close();
+    store = openStore({ filename, now });
+    server.removeAllListeners('request');
+    attachApp();
+  }
 
   async function post(path, body, token, organizationId) {
     const headers = {};
@@ -207,7 +220,7 @@ async function fixture(t, { withAdmin = false, adminQrConfig } = {}) {
 
   return {
     post, login, call, good, owner, enrollment, assign, archive, joinOrganization, upload, get, qrRequests, now,
-    adminLogin, adminRequest, adminFetch, financeFetch,
+    adminLogin, adminRequest, adminFetch, financeFetch, reopenStore,
     admin: createAdminData(store, { now, qrCode: wechat.qrCode }),
     scope: (id) => store.scope(id),
     advance(ms) { currentTime += ms; },
@@ -228,6 +241,100 @@ async function expectMissingImage(f, url) {
   assert.equal(response.status, 404);
   assert.equal((await response.json()).error.code, 'NOT_FOUND');
 }
+
+test('超级管理员可自助改密，原会话失效且服务重启后保留新密码', async (t) => {
+  const f = await fixture(t, { withAdmin: true });
+  const signIn = password => f.adminRequest('POST', '/session', { username: f.adminLogin.username, password });
+  const sessionCookie = async password => {
+    const login = await signIn(password);
+    assert.equal(accepted(login).role, 'platform');
+    return login.response.headers.get('set-cookie').split(';', 1)[0];
+  };
+  const first = await sessionCookie(f.adminLogin.password);
+  const second = await sessionCookie(f.adminLogin.password);
+  const change = (currentPassword, newPassword, cookie) =>
+    f.adminRequest('PATCH', '/session/password', { currentPassword, newPassword }, cookie);
+  const replacement = randomBytes(6).toString('base64url');
+
+  rejected(await change(f.adminLogin.password, replacement), 401, 'UNAUTHENTICATED');
+  rejected(await change(randomBytes(24).toString('base64url'), replacement, first), 400, 'INVALID_CURRENT_PASSWORD');
+  for (const invalid of ['x'.repeat(7), 'x'.repeat(129)]) {
+    rejected(await change(f.adminLogin.password, invalid, first), 400, 'INVALID_INPUT');
+  }
+  assert.equal(accepted(await f.adminRequest('GET', '/session', undefined, first)).role, 'platform');
+
+  const changed = await change(f.adminLogin.password, replacement, first);
+  assert.equal(accepted(changed), null);
+  assert.match(changed.response.headers.get('set-cookie') || '', /^tuoguan_admin_session=;/);
+  for (const cookie of [first, second]) {
+    rejected(await f.adminRequest('GET', '/session', undefined, cookie), 401, 'UNAUTHENTICATED');
+  }
+  rejected(await signIn(f.adminLogin.password), 401, 'UNAUTHENTICATED');
+  accepted(await f.adminRequest('GET', '/accounts', undefined, await sessionCookie(replacement)));
+
+  await f.reopenStore();
+  rejected(await signIn(f.adminLogin.password), 401, 'UNAUTHENTICATED');
+  accepted(await f.adminRequest('GET', '/accounts', undefined, await sessionCookie(replacement)));
+});
+
+test('机构管理员可自助改密，超级管理员可单独重置该账号密码', async (t) => {
+  const f = await fixture(t, { withAdmin: true });
+  const newPassword = () => randomBytes(6).toString('base64url');
+  const login = credentials => f.adminRequest('POST', '/session', credentials);
+  const sessionCookie = async credentials => {
+    const response = await login(credentials);
+    accepted(response);
+    return response.response.headers.get('set-cookie').split(';', 1)[0];
+  };
+  const superCookie = await sessionCookie(f.adminLogin);
+  const manager = { username: 'fixture-finance-admin', password: newPassword() };
+  const peer = { username: 'fixture-peer-admin', password: newPassword() };
+  const managerSettings = {
+    ...manager, organizationIds: [alpha.id], menuKeys: ['finance'],
+  };
+  rejected(await f.adminRequest('POST', '/accounts', {
+    ...managerSettings, password: 'x'.repeat(7),
+  }, superCookie), 400, 'INVALID_INPUT');
+  accepted(await f.adminRequest('POST', '/accounts', managerSettings, superCookie));
+  accepted(await f.adminRequest('POST', '/accounts', { ...peer, organizationIds: [beta.id] }, superCookie));
+  const first = await sessionCookie(manager);
+  const second = await sessionCookie(manager);
+  const peerCookie = await sessionCookie(peer);
+  const reset = (username, password, cookie) => f.adminRequest('PATCH', '/accounts/' + username, { password }, cookie);
+  const actor = { username: manager.username, role: 'institution', organizationIds: [alpha.id], menuKeys: ['finance'] };
+
+  rejected(await reset(peer.username, newPassword(), first), 403, 'FORBIDDEN');
+  rejected(await reset(f.adminLogin.username, newPassword(), first), 403, 'FORBIDDEN');
+  rejected(await reset(f.adminLogin.username, newPassword(), superCookie), 403, 'FORBIDDEN');
+  rejected(await f.adminRequest('PATCH', '/session/password', {
+    currentPassword: manager.password, newPassword: 'x'.repeat(7),
+  }, first), 400, 'INVALID_INPUT');
+
+  const replacement = newPassword();
+  const changed = await f.adminRequest('PATCH', '/session/password', {
+    currentPassword: manager.password, newPassword: replacement,
+  }, first);
+  assert.equal(accepted(changed), null);
+  assert.match(changed.response.headers.get('set-cookie') || '', /^tuoguan_admin_session=;/);
+  for (const cookie of [first, second]) {
+    rejected(await f.adminRequest('GET', '/session', undefined, cookie), 401, 'UNAUTHENTICATED');
+  }
+  rejected(await login(manager), 401, 'UNAUTHENTICATED');
+  const changedCookie = await sessionCookie({ ...manager, password: replacement });
+  assert.deepEqual(accepted(await f.adminRequest('GET', '/session', undefined, changedCookie)), actor);
+
+  const resetPassword = newPassword();
+  rejected(await reset(manager.username, 'x'.repeat(7), superCookie), 400, 'INVALID_INPUT');
+  assert.deepEqual(accepted(await reset(manager.username, resetPassword, superCookie)).account, { ...actor, active: true });
+  rejected(await f.adminRequest('GET', '/session', undefined, changedCookie), 401, 'UNAUTHENTICATED');
+  rejected(await login({ ...manager, password: replacement }), 401, 'UNAUTHENTICATED');
+  const resetCookie = await sessionCookie({ ...manager, password: resetPassword });
+  assert.deepEqual(accepted(await f.adminRequest('GET', '/session', undefined, resetCookie)), actor);
+  rejected(await f.adminRequest('GET', '/organizations/' + beta.id, undefined, resetCookie), 403, 'FORBIDDEN');
+  rejected(await f.adminRequest('GET', '/organizations/' + alpha.id + '/records/students', undefined, resetCookie), 403, 'MENU_FORBIDDEN');
+  assert.equal(accepted(await f.adminRequest('GET', '/session', undefined, peerCookie)).username, peer.username);
+  assert.equal(accepted(await f.adminRequest('GET', '/session', undefined, superCookie)).role, 'platform');
+});
 
 test('微信身份可信，固定码登记经审核，父母和兄弟姐妹按学生隔离', async (t) => {
   const f = await fixture(t);
@@ -1583,9 +1690,11 @@ test('实用工具目录由平台统一管理，机构控制入口和广告，�
   assert.deepEqual(initial.availableTools.map(({ key }) => key), [
     'focus-timer', 'unit-converter', 'date-calculator', 'image-compressor', 'sst-make',
     'zitie-strokes', 'zitie-hanzi', 'zitie-number', 'zitie-pinyin', 'zitie-letters', 'zitie-words',
+    'sd-make', 'pybz', 'kpyxhz', 'story-library', 'idiom-stories',
   ]);
-  assert.deepEqual(initial.availableTools.slice(-6).map(({ name }) => name), [
+  assert.deepEqual(initial.availableTools.slice(-11).map(({ name }) => name), [
     '基础笔画', '汉字描红', '数字描红', '拼音描红', '英文字母', '英文单词',
+    '数独生成', '拼音标注', '看拼音写汉字', '启蒙故事', '成语故事',
   ]);
   assert.deepEqual(initial.iconOptions.map(({ key }) => key), [
     'toolbox', 'timer', 'ruler', 'calendar', 'gallery', 'school', 'homework', 'document', 'qr', 'meal', 'message', 'search',
@@ -1766,7 +1875,7 @@ test('PDF 预览逐页渲染实际文件，限制在有权限的机构工具内'
   accepted(await f.adminRequest('PUT', '/tools/catalog', {
     revision: 0, categories: [{
       id: 'writing', name: '字帖', teacherVisible: true, parentVisible: true,
-      tools: [{ key: 'zitie-hanzi', name: '汉字描红', teacherVisible: true, parentVisible: false }],
+      tools: ['zitie-hanzi', 'sd-make', 'pybz', 'kpyxhz'].map(key => ({ key, teacherVisible: true, parentVisible: false })),
     }],
   }, cookie));
   const input = { page: 1, toolKey: 'zitie-hanzi', categoryId: 'writing', pdfBase64: previewFixturePdf() };
@@ -1796,6 +1905,9 @@ test('PDF 预览逐页渲染实际文件，限制在有权限的机构工具内'
   assert.equal(pngBytes.readUInt32BE(16), first.width);
   assert.equal(pngBytes.readUInt32BE(20), first.height);
   assert.notEqual(first.imageBase64, second.imageBase64);
+  for (const toolKey of ['sd-make', 'pybz', 'kpyxhz']) {
+    assert.equal(accepted(await preview({ toolKey })).pageCount, 2);
+  }
   const { createCanvas, loadImage } = require('@napi-rs/canvas');
   const target = createCanvas(first.width, first.height).getContext('2d');
   target.drawImage(await loadImage(pngBytes), 0, 0);
@@ -1906,4 +2018,175 @@ test('平台工具图标跨机构使用，图片票据随可见性、图标引�
 
   const stillVisible = (await list(otherTeacher, beta))[0].tools[0].iconUrl;
   await expectImage(f, stillVisible, png, 'image/png');
+});
+
+test('启蒙故事支持后台分页维护与小程序播放，草稿和已撤销的媒体不可访问', async (t) => {
+  const f = await fixture(t, { withAdmin: true });
+  const teacher = await f.owner();
+  const parent = await f.login('story-parent');
+  await f.joinOrganization(teacher, parent, alpha.id, 'parent');
+  const login = await f.adminRequest('POST', '/session', f.adminLogin);
+  const platform = login.response.headers.get('set-cookie').split(';', 1)[0];
+  const origin = new URL(login.response.url).origin;
+  const admin = (method, path, body) => f.adminRequest(method, path, body, platform);
+  const organizationSettings = '/organizations/' + alpha.id + '/tools';
+  accepted(await admin('PUT', organizationSettings, { enabled: true, revision: 0 }));
+  const storyCatalog = { revision: 0, categories: [{
+    id: 'voice-stories', name: '语音故事', parentVisible: true, teacherVisible: true,
+    tools: [{ key: 'story-library', name: '启蒙故事', parentVisible: true, teacherVisible: true, adEnabled: false },
+      { key: 'idiom-stories', name: '成语故事', parentVisible: true, teacherVisible: true }],
+  }] };
+  accepted(await admin('PUT', '/tools/catalog', storyCatalog));
+
+  // Three MPEG-1 Layer III silence frames at 128 kbps / 44.1 kHz.
+  const frame = Buffer.alloc(417);
+  frame.set([0xff, 0xfb, 0x90, 0x64]);
+  const audio = Buffer.concat([frame, frame, frame]);
+  function form(fields, clip) {
+    const input = new FormData();
+    for (const [key, value] of Object.entries(fields)) input.set(key, String(value));
+    if (clip) {
+      input.set('cover', new Blob([png], { type: 'image/png' }), 'cover.png');
+      input.set('audio', new Blob([clip], { type: 'audio/mpeg' }), 'story.mp3');
+    }
+    return input;
+  }
+  const create = (id, title, order, published, clip = audio) =>
+    admin('POST', '/stories', form({ id, title, order, published }, clip));
+  const first = await create('story-one', '河边的风筝', 1, true);
+  assert.equal(first.response.ok, true, JSON.stringify(first.body.error));
+  assert.deepEqual([first.body.data.story.adEnabled, first.body.data.story.adProbability], [false, 0]);
+  accepted(await admin('POST', '/stories', form({
+    id: 'story-two', title: '山上的云', order: 2, published: false, description: '',
+    adEnabled: true, adProbability: 100,
+  }, audio)));
+  const idiomQuery = '?toolKey=idiom-stories';
+  const original = '第一段。\n\n第二段。';
+  const idiom = accepted(await admin('POST', '/stories', form({
+    id: 'idiom-one', toolKey: 'idiom-stories', title: '成语故事测试', order: 1, published: true,
+    transcript: original, adEnabled: true, adProbability: 100,
+  }, audio))).story;
+  assert.equal(idiom.transcript, original);
+  assert.equal(idiom.toolKey, 'idiom-stories');
+  assert.ok(idiom.audioUrl.endsWith(idiomQuery));
+  const idiomMedia = idiom.audioUrl.replace(/^\/admin-api/, '');
+  assert.equal((await f.adminFetch('GET', idiomMedia, undefined, platform)).status, 200);
+  rejected(await admin('GET', idiomMedia.split('?')[0]), 404, 'NOT_FOUND');
+  assert.deepEqual(accepted(await admin('GET', '/stories' + idiomQuery)).items.map(s => s.id), ['idiom-one']);
+  assert.deepEqual(accepted(await admin('GET', '/stories')).items.map(s => s.id), ['story-one', 'story-two']);
+  rejected(await admin('PATCH', '/stories/idiom-one', form({ title: '跨库编辑' })), 404, 'NOT_FOUND');
+  rejected(await admin('DELETE', '/stories/idiom-one'), 404, 'NOT_FOUND');
+  rejected(await admin('PATCH', '/stories/idiom-one' + idiomQuery, form({ transcript: '字'.repeat(12001) })), 400, 'INVALID_INPUT');
+  rejected(await admin('PATCH', '/stories/story-one', form({ transcript: original })), 400, 'INVALID_INPUT');
+  const revisedOriginal = '新原文。\n\n' + original;
+  assert.equal(accepted(await admin('PATCH', '/stories/idiom-one' + idiomQuery, form({ transcript: revisedOriginal }))).story.transcript, revisedOriginal);
+  rejected(await create('story-one', '重复故事', 3, true), 409, 'ALREADY_EXISTS');
+  assert.equal((await create('not-a-clip', '错误音频', 3, true, Buffer.from('audio extension only'))).response.status, 400);
+  const draft = accepted(await admin('GET', '/stories?keyword=山上&page=1&pageSize=1'));
+  assert.deepEqual(draft.items.map(({ id, published }) => ({ id, published })), [{ id: 'story-two', published: false }]);
+  assert.deepEqual([draft.items[0].adEnabled, draft.items[0].adProbability], [true, 100]);
+  for (const invalid of [{ adEnabled: 'on' }, { adProbability: -1 }, { adProbability: 101 }, { adProbability: 0.5 }]) {
+    rejected(await admin('PATCH', '/stories/story-one', form(invalid)), 400, 'INVALID_INPUT');
+  }
+
+  await admin('POST', '/accounts', { username: 'story-staff', password: 'fictional-story-pass', organizationIds: [alpha.id] });
+  const staffLogin = await f.adminRequest('POST', '/session', { username: 'story-staff', password: 'fictional-story-pass' });
+  const staff = staffLogin.response.headers.get('set-cookie').split(';', 1)[0];
+  rejected(await f.adminRequest('DELETE', '/stories/story-one', undefined, staff), 403, 'FORBIDDEN');
+
+  const mini = async (path = '', token = parent, query = '') => {
+    const response = await fetch(origin + '/api/v1/stories' + path + '?categoryId=voice-stories' + query, {
+      headers: { Authorization: 'Bearer ' + token, 'X-Organization-Id': alpha.id },
+    });
+    return { response, body: await response.json() };
+  };
+  const published = accepted(await mini());
+  assert.deepEqual(published.items.map(item => item.title), ['河边的风筝']);
+  assert.equal(Object.hasOwn(published.items[0], 'audioUrl'), false);
+  assert.equal(Object.hasOwn(published.items[0], 'adEnabled'), false);
+  await expectImage(f, published.items[0].coverUrl, png, 'image/png');
+  rejected(await mini('/story-two'), 404, 'NOT_FOUND');
+  const detail = accepted(await mini('/story-one', teacher)).story;
+  assert.equal(detail.title, '河边的风筝');
+  assert.equal(Object.hasOwn(detail, 'transcript'), false);
+  const idiomParam = '&toolKey=idiom-stories';
+  const visibleIdioms = accepted(await mini('', parent, idiomParam));
+  assert.deepEqual(visibleIdioms.items.map(s => s.id), ['idiom-one']);
+  assert.equal(Object.hasOwn(visibleIdioms.items[0], 'transcript'), false);
+  const miniIdiom = accepted(await mini('/idiom-one', parent, idiomParam)).story;
+  assert.equal(miniIdiom.transcript, revisedOriginal);
+  assert.equal(miniIdiom.adEnabled, true);
+  assert.equal((await fetch(miniIdiom.audioUrl)).status, 200);
+  rejected(await mini('/idiom-one'), 404, 'NOT_FOUND');
+  rejected(await mini('/story-one', parent, idiomParam), 404, 'NOT_FOUND');
+  assert.deepEqual([detail.adEnabled, detail.adProbability, detail.teacherAdExempt], [false, 0, false]);
+  const range = await fetch(detail.audioUrl, { headers: { Range: 'bytes=0-99' } });
+  assert.equal(range.status, 206);
+  assert.equal(range.headers.get('content-type'), 'audio/mpeg');
+  assert.equal(range.headers.get('content-range'), 'bytes 0-99/' + audio.length);
+  assert.deepEqual(Buffer.from(await range.arrayBuffer()), audio.subarray(0, 100));
+
+  accepted(await admin('PATCH', '/stories/story-one', form({ adEnabled: true, adProbability: 60 })));
+  const changed = accepted(await mini('/story-one', parent)).story;
+  assert.deepEqual([changed.adEnabled, changed.adProbability, changed.teacherAdExempt], [true, 60, false]);
+  storyCatalog.revision = 1;
+  storyCatalog.categories[0].tools[0].teacherAdExempt = true;
+  storyCatalog.categories[0].tools[1].parentVisible = false;
+  accepted(await admin('PUT', '/tools/catalog', storyCatalog));
+  const exempt = accepted(await mini('/story-one', teacher)).story;
+  assert.deepEqual([exempt.adEnabled, exempt.adProbability, exempt.teacherAdExempt], [true, 60, true]);
+  await expectMissingImage(f, miniIdiom.audioUrl);
+  assert.equal((await fetch(changed.audioUrl)).status, 200);
+  rejected(await mini('/idiom-one', parent, idiomParam), 403, 'FORBIDDEN');
+  const teacherIdiom = accepted(await mini('/idiom-one', teacher, idiomParam)).story;
+  assert.equal(teacherIdiom.transcript, revisedOriginal);
+  accepted(await admin('DELETE', '/stories/idiom-one' + idiomQuery));
+  await expectMissingImage(f, teacherIdiom.audioUrl);
+
+  accepted(await admin('PATCH', '/stories/story-two', form({ published: true, title: '山上的白云' })));
+  const pageOne = accepted(await mini('', parent, '&page=1&pageSize=1'));
+  assert.deepEqual([pageOne.total, pageOne.hasMore, pageOne.items[0].id], [2, true, 'story-one']);
+  const pageTwo = accepted(await mini('', parent, '&page=2&pageSize=1'));
+  assert.deepEqual([pageTwo.hasMore, pageTwo.items[0].title], [false, '山上的白云']);
+  accepted(await admin('PATCH', '/stories/story-one', form({ published: false })));
+  await expectMissingImage(f, detail.audioUrl);
+  accepted(await admin('DELETE', '/stories/story-one'));
+  rejected(await mini('/story-one'), 404, 'NOT_FOUND');
+  const last = accepted(await mini('/story-two')).story;
+  assert.deepEqual([last.adEnabled, last.adProbability], [true, 100]);
+  accepted(await admin('PUT', organizationSettings, { enabled: true, adsEnabled: false, revision: 1 }));
+  const masterDisabled = accepted(await mini('/story-two')).story;
+  assert.deepEqual([masterDisabled.adEnabled, masterDisabled.adProbability], [false, 100]);
+  accepted(await admin('PUT', organizationSettings, { enabled: false, revision: 2 }));
+  assert.equal((await mini()).response.status, 403);
+  await expectMissingImage(f, last.audioUrl);
+});
+
+test('启蒙故事旧库迁移后原内容保留，并补齐广告和故事库默认值', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'tuoguan-story-ads-'));
+  t.after(() => rm(directory, { force: true, recursive: true }));
+  const filename = join(directory, 'old.sqlite');
+  const legacy = new DatabaseSync(filename);
+  try {
+    legacy.exec(`
+      CREATE TABLE platform_stories (
+        id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL,
+        sort_order INTEGER NOT NULL, published INTEGER NOT NULL, cover_id TEXT NOT NULL,
+        cover_mime TEXT NOT NULL, audio_id TEXT NOT NULL, revision INTEGER NOT NULL
+      ) STRICT;
+      INSERT INTO platform_stories VALUES ('old-story', '旧故事', '原简介', 27, 1, 'cover', 'image/png', 'audio', 3);
+    `);
+  } finally {
+    legacy.close();
+  }
+  const store = openStore({ filename });
+  try {
+    assert.deepEqual(await store.findStory('old-story'), {
+      id: 'old-story', title: '旧故事', description: '原简介', order: 27, published: true,
+      coverId: 'cover', coverMime: 'image/png', audioId: 'audio', revision: 3, adEnabled: false, adProbability: 0,
+      toolKey: 'story-library', transcript: '',
+    });
+  } finally {
+    await store.close();
+  }
 });

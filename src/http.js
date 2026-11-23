@@ -6,6 +6,7 @@ const { createBusiness } = require('./business');
 const { createEnrollment } = require('./enrollment');
 const { createMiniFinanceRouter } = require('./mini-finance-http');
 const { createMealExpenseRouter } = require('./admin-meal-expenses');
+const { createMiniStoryRouter } = require('./story-http');
 const { BusinessError } = require('./validation');
 const { requestsPage, pageItems } = require('./pagination');
 const { parsePdfPreviewInput, renderPdfPreview, PdfPreviewError, pdfPreviewRequestLimit } = require('./pdf-preview');
@@ -229,6 +230,7 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
   app.use('/api/v1/finance', requireAuth, assertOrganization, createMiniFinanceRouter({ store, mediaStorage, now }));
   app.use('/api/v1/meal-expenses', requireAuth, assertOrganization,
     createMealExpenseRouter({ store, mediaStorage, now, miniProgram: true }));
+  app.use('/api/v1/stories', createMiniStoryRouter({ store, mediaStorage, requireAuth, assertOrganization, businessFor }));
 
   app.post('/api/v1/tools/pdf-preview', requireAuth, assertOrganization, limitPdfPreviews, parsePdfPreviewJson, async (req, res) => {
     try {

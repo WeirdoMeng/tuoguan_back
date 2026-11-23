@@ -7,11 +7,10 @@ const { documentId, fail } = require('./validation');
 const { collections, getDocument, updateDocument } = require('./business-database');
 
 const maxBytes = 8 * 1024 * 1024;
+const maxStoryAudioBytes = 24 * 1024 * 1024;
 const mealUploadScope = 'meal-content';
-const lifetime = 300 * 1000;
 const nonceSize = 12;
 const tagSize = 16;
-const tokenPurpose = Buffer.from('mmw private media v1');
 const pngHeader = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
 function imageMime(buffer) {
@@ -33,20 +32,43 @@ function textIdentifier(value) {
   return typeof value === 'string' && value.length > 0 && value.length <= 128;
 }
 
-function createMediaStorage({ directory, publicOrigin, secret, now = Date.now }) {
-  if (typeof directory !== 'string' || !directory) throw new TypeError('缺少照片存储目录');
-  if (!(typeof secret === 'string' || Buffer.isBuffer(secret)) || !secret.length) {
-    throw new TypeError('缺少照片票据密钥');
+const mpeg1Rates = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+const mpeg2Rates = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+
+function mp3FrameLength(buffer, offset) {
+  if (offset + 4 > buffer.length) return 0;
+  const header = buffer.readUInt32BE(offset);
+  const version = (header >>> 19) & 3;
+  const layer = (header >>> 17) & 3;
+  if (header >>> 21 !== 0x7ff || version === 1 || layer !== 1) return 0;
+  const bitrate = (version === 3 ? mpeg1Rates : mpeg2Rates)[(header >>> 12) & 15];
+  const sampleRate = [44100, 48000, 32000][(header >>> 10) & 3];
+  if (!bitrate || !sampleRate) return 0;
+  // MPEG-2 halves both the sampling rate and frame sample count. MPEG-2.5 halves the sampling rate again.
+  const multiplier = version === 0 ? 288_000 : 144_000;
+  return Math.floor(multiplier * bitrate / sampleRate) + ((header >>> 9) & 1);
+}
+
+function isMp3(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 10) return false;
+  let offset = 0;
+  if (buffer.subarray(0, 3).toString('ascii') === 'ID3') {
+    const version = buffer[3];
+    const size = buffer.subarray(6, 10);
+    if (version < 2 || version > 4 || size.some(byte => byte >= 128)) return false;
+    offset = 10 + size.reduce((total, byte) => total * 128 + byte, 0) + (version === 4 && (buffer[5] & 0x10) ? 10 : 0);
   }
-  const origin = new URL(publicOrigin);
-  if (!['http:', 'https:'].includes(origin.protocol) || origin.username || origin.password) {
-    throw new TypeError('照片访问地址无效');
-  }
-  const root = path.resolve(directory);
+  const first = mp3FrameLength(buffer, offset);
+  const second = first && mp3FrameLength(buffer, offset + first);
+  return second > 0 && offset + first + second <= buffer.length;
+}
+
+function mediaTickets({ origin, secret, now, purpose, lifetime, endpoint }) {
+  const tokenPurpose = Buffer.from(purpose);
   const key = createHash('sha256').update(tokenPurpose).update(Buffer.from([0])).update(secret).digest();
 
   function sign({ organizationId, openid, id }) {
-    if (!textIdentifier(organizationId) || !textIdentifier(openid)) throw new TypeError('照片票据身份无效');
+    if (!textIdentifier(organizationId) || !textIdentifier(openid)) throw new TypeError('媒体票据身份无效');
     documentId(id);
     const nonce = randomBytes(nonceSize);
     const cipher = createCipheriv('aes-256-gcm', key, nonce, { authTagLength: tagSize });
@@ -54,7 +76,7 @@ function createMediaStorage({ directory, publicOrigin, secret, now = Date.now })
     const plain = JSON.stringify([organizationId, openid, id, now() + lifetime]);
     const ciphertext = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
     const ticket = Buffer.concat([nonce, ciphertext, cipher.getAuthTag()]).toString('base64url');
-    return origin.origin + '/api/v1/media/' + ticket;
+    return origin.origin + endpoint + ticket;
   }
 
   function parseTicket(ticket) {
@@ -83,6 +105,24 @@ function createMediaStorage({ directory, publicOrigin, secret, now = Date.now })
     }
   }
 
+  return { sign, parseTicket };
+}
+
+function createMediaStorage({ directory, publicOrigin, secret, now = Date.now }) {
+  if (typeof directory !== 'string' || !directory) throw new TypeError('缺少照片存储目录');
+  if (!(typeof secret === 'string' || Buffer.isBuffer(secret)) || !secret.length) {
+    throw new TypeError('缺少照片票据密钥');
+  }
+  const origin = new URL(publicOrigin);
+  if (!['http:', 'https:'].includes(origin.protocol) || origin.username || origin.password) {
+    throw new TypeError('照片访问地址无效');
+  }
+  const root = path.resolve(directory);
+  const images = mediaTickets({ origin, secret, now, purpose: 'mmw private media v1', lifetime: 300_000, endpoint: '/api/v1/media/' });
+  const stories = mediaTickets({
+    origin, secret, now, purpose: 'mmw private story media v1', lifetime: 3_600_000, endpoint: '/api/v1/stories/media/',
+  });
+
   async function photoPath({ organizationId, id }, create = false) {
     if (!textIdentifier(organizationId)) throw new TypeError('照片所属机构无效');
     documentId(id);
@@ -94,9 +134,7 @@ function createMediaStorage({ directory, publicOrigin, secret, now = Date.now })
     return { folder, target: path.join(folder, id) };
   }
 
-  async function write({ organizationId, id, buffer }) {
-    const mime = imageMime(buffer);
-    if (!mime || buffer.length > maxBytes) fail('INVALID_UPLOAD', '图片格式无效或单张超过 8 MB');
+  async function writeAsset({ organizationId, id, buffer }) {
     const { folder, target } = await photoPath({ organizationId, id }, true);
     const temporary = path.join(folder, '.' + id + '-' + randomBytes(12).toString('hex'));
     try {
@@ -106,7 +144,19 @@ function createMediaStorage({ directory, publicOrigin, secret, now = Date.now })
     } finally {
       await unlink(temporary).catch(() => {});
     }
+  }
+
+  async function write(reference) {
+    const mime = imageMime(reference.buffer);
+    if (!mime || reference.buffer.length > maxBytes) fail('INVALID_UPLOAD', '图片格式无效或单张超过 8 MB');
+    await writeAsset(reference);
     return { mime };
+  }
+
+  async function writeStoryAudio(reference) {
+    if (reference.buffer?.length > maxStoryAudioBytes) fail('STORY_MEDIA_TOO_LARGE', '故事音频请控制在 24 MB 以内。');
+    if (!isMp3(reference.buffer)) fail('INVALID_UPLOAD', '请选择有效的 MP3 故事音频。');
+    await writeAsset(reference);
   }
 
   async function resolve(reference) {
@@ -125,7 +175,9 @@ function createMediaStorage({ directory, publicOrigin, secret, now = Date.now })
     await unlink(target);
   }
 
-  return { sign, parseTicket, write, resolve, remove };
+  return {
+    ...images, signStory: stories.sign, parseStoryTicket: stories.parseTicket, write, writeStoryAudio, resolve, remove,
+  };
 }
 
 function createMedia({ storage, db, organizationId }) {
@@ -174,4 +226,4 @@ function createMedia({ storage, db, organizationId }) {
   return { claim, read, sign };
 }
 
-module.exports = { createMediaStorage, createMedia, imageMime, mealUploadScope };
+module.exports = { createMediaStorage, createMedia, imageMime, mealUploadScope, maxStoryAudioBytes };

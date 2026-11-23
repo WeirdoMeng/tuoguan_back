@@ -2,6 +2,7 @@
 
 const { collections, newId, getDocument, setDocument } = require('./business-database');
 const { imageMime } = require('./media');
+const { storyToolKey, idiomStoryToolKey } = require('./story-library');
 const { documentId, fail, text } = require('./validation');
 
 const settingsKey = 'utility-tools';
@@ -28,6 +29,11 @@ const toolNames = new Map([
   ['zitie-pinyin', '拼音描红'],
   ['zitie-letters', '英文字母'],
   ['zitie-words', '英文单词'],
+  ['sd-make', '数独生成'],
+  ['pybz', '拼音标注'],
+  ['kpyxhz', '看拼音写汉字'],
+  [storyToolKey, '启蒙故事'],
+  [idiomStoryToolKey, '成语故事'],
 ]);
 const availableTools = [...toolNames].map(([key, name]) => ({ key, name }));
 const toolIconNames = new Map([
