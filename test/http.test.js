@@ -1690,11 +1690,11 @@ test('实用工具目录由平台统一管理，机构控制入口和广告，�
   assert.deepEqual(initial.availableTools.map(({ key }) => key), [
     'focus-timer', 'unit-converter', 'date-calculator', 'image-compressor', 'sst-make',
     'zitie-strokes', 'zitie-hanzi', 'zitie-number', 'zitie-pinyin', 'zitie-letters', 'zitie-words',
-    'sd-make', 'pybz', 'kpyxhz', 'story-library', 'idiom-stories',
+    'sd-make', 'rmb-practice', 'pybz', 'kpyxhz', 'story-library', 'idiom-stories',
   ]);
-  assert.deepEqual(initial.availableTools.slice(-11).map(({ name }) => name), [
+  assert.deepEqual(initial.availableTools.slice(-12).map(({ name }) => name), [
     '基础笔画', '汉字描红', '数字描红', '拼音描红', '英文字母', '英文单词',
-    '数独生成', '拼音标注', '看拼音写汉字', '启蒙故事', '成语故事',
+    '数独生成', '认识人民币', '拼音标注', '看拼音写汉字', '启蒙故事', '成语故事',
   ]);
   assert.deepEqual(initial.iconOptions.map(({ key }) => key), [
     'toolbox', 'timer', 'ruler', 'calendar', 'gallery', 'school', 'homework', 'document', 'qr', 'meal', 'message', 'search',
@@ -1829,6 +1829,52 @@ test('实用工具目录由平台统一管理，机构控制入口和广告，�
   assert.equal((await f.good(parent, 'getSession')).toolsEnabled, false);
   assert.deepEqual(await mini(parent), { enabled: false, categories: [] });
   assert.deepEqual(await banners(parent), { banners: toolsOff.banners });
+});
+
+test('认识人民币的闯关数量可后台配置，旧客户端保存其他字段时保留配置', async (t) => {
+  const f = await fixture(t, { withAdmin: true });
+  const teacher = await f.owner();
+  async function adminCookie() {
+    const login = await f.adminRequest('POST', '/session', f.adminLogin);
+    accepted(login);
+    return login.response.headers.get('set-cookie').split(';', 1)[0];
+  }
+  let cookie = await adminCookie();
+  const catalog = (method, body) => f.adminRequest(method, '/tools/catalog', body, cookie);
+  const tool = { key: 'rmb-practice', parentVisible: true, teacherVisible: true, adEnabled: true, adProbability: 100 };
+  const math = { id: 'math', name: '数学工具', parentVisible: true, teacherVisible: true };
+  const save = (revision, entry, extra = []) => catalog('PUT', { revision, categories: [{ ...math, tools: [entry, ...extra] }] });
+  const first = accepted(await save(0, tool));
+  assert.equal(first.settings.categories[0].tools[0].name, '认识人民币');
+  assert.deepEqual(first.settings.categories[0].tools[0].rmbPractice, { regularBeforeBonus: 3, bonusOrdersPerSet: 5 });
+  for (const rmbPractice of [
+    null, [], {}, { regularBeforeBonus: -1, bonusOrdersPerSet: 2 }, { regularBeforeBonus: 101, bonusOrdersPerSet: 2 },
+    { regularBeforeBonus: '2', bonusOrdersPerSet: 5 }, { regularBeforeBonus: 4, bonusOrdersPerSet: 2.5 },
+    { regularBeforeBonus: 1, bonusOrdersPerSet: 0 }, { regularBeforeBonus: 1, bonusOrdersPerSet: 51 },
+  ]) {
+    rejected(await save(first.settings.revision, { ...tool, rmbPractice }), 400, 'INVALID_INPUT');
+  }
+
+  const rmbPractice = { regularBeforeBonus: 0, bonusOrdersPerSet: 50 };
+  const other = { key: 'sd-make', parentVisible: true, teacherVisible: true, rmbPractice };
+  const saved = accepted(await save(first.settings.revision, { ...tool, rmbPractice }, [other]));
+  rejected(await save(first.settings.revision, tool), 409, 'CONFLICT');
+  accepted(await save(saved.settings.revision, { ...tool, teacherAdExempt: true }, [other]));
+  await f.reopenStore();
+  cookie = await adminCookie();
+  const { tools } = accepted(await catalog('GET')).settings.categories[0];
+  assert.deepEqual(tools[0].rmbPractice, rmbPractice);
+  assert.equal(tools[0].teacherAdExempt, true);
+  assert.equal(Object.hasOwn(tools[1], 'rmbPractice'), false);
+
+  const settings = f.scope(alpha.id).collection('mmw_config').doc('utility-tools');
+  await settings.set({ data: { enabled: true, revision: 1, adsEnabled: false } });
+  const visible = (await f.good(teacher, 'listTools', {}, alpha.id)).categories[0].tools;
+  assert.deepEqual(visible[0].rmbPractice, rmbPractice);
+  assert.equal(visible[0].adEnabled, false);
+  assert.equal(visible[0].adProbability, 100);
+  assert.equal(visible[0].teacherAdExempt, true);
+  assert.equal(Object.hasOwn(visible[1], 'rmbPractice'), false);
 });
 
 function previewFixturePdf() {

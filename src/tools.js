@@ -13,6 +13,7 @@ const maxToolIconBytes = 512 * 1024;
 const toolIconType = 'toolIcon';
 const toolIconMimes = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const platformIconNamespace = 'platform:tool-icons';
+const rmbPracticeKey = 'rmb-practice';
 const defaultBanners = {
   tools: true, profile: false, work: false, mealPost: false,
   dailyPost: false, weeklyMenu: false, toolDetail: false,
@@ -30,6 +31,7 @@ const toolNames = new Map([
   ['zitie-letters', '英文字母'],
   ['zitie-words', '英文单词'],
   ['sd-make', '数独生成'],
+  [rmbPracticeKey, '认识人民币'],
   ['pybz', '拼音标注'],
   ['kpyxhz', '看拼音写汉字'],
   [storyToolKey, '启蒙故事'],
@@ -84,6 +86,30 @@ function adSettings({ adEnabled = false, adProbability = 0, teacherAdExempt = fa
   };
 }
 
+function practiceCount(value, minimum, maximum) {
+  return Number.isInteger(value) && value >= minimum && value <= maximum;
+}
+
+function readRmbPractice(input) {
+  const { regularBeforeBonus, bonusOrdersPerSet } = input ?? {};
+  return {
+    regularBeforeBonus: practiceCount(regularBeforeBonus, 0, 100) ? regularBeforeBonus : 3,
+    bonusOrdersPerSet: practiceCount(bonusOrdersPerSet, 1, 50) ? bonusOrdersPerSet : 5,
+  };
+}
+
+function rmbPracticeFrom(input, previous) {
+  if (input === undefined) return readRmbPractice(previous);
+  const { regularBeforeBonus, bonusOrdersPerSet } = object(input, '人民币闯关设置');
+  if (!practiceCount(regularBeforeBonus, 0, 100)) {
+    fail('INVALID_INPUT', '免费试玩关卡数须为 0–100 的整数');
+  }
+  if (!practiceCount(bonusOrdersPerSet, 1, 50)) {
+    fail('INVALID_INPUT', '每次解锁关卡数须为 1–50 的整数');
+  }
+  return { regularBeforeBonus, bonusOrdersPerSet };
+}
+
 function validateBanners(input) {
   const banners = object(input, '横幅广告配置');
   for (const [key, visible] of Object.entries(banners)) {
@@ -100,7 +126,7 @@ function storedBanners(record) {
   }));
 }
 
-function toolsInCategory(input) {
+function toolsInCategory(input, previousTools = []) {
   if (!Array.isArray(input) || input.length > toolLimit) {
     fail('INVALID_INPUT', '每个分类最多添加 ' + toolLimit + ' 个工具');
   }
@@ -115,7 +141,12 @@ function toolsInCategory(input) {
     if (icon !== '' && !toolIconNames.has(icon)) fail('INVALID_INPUT', '请选择可用的工具图标');
     if (iconId !== '') documentId(iconId);
     keys.add(key);
-    return { key, name: text(name, '工具名称', 32, true), icon, iconId, ...visibility(item), ...adSettings(item) };
+    return {
+      key, name: text(name, '工具名称', 32, true), icon, iconId, ...visibility(item), ...adSettings(item),
+      ...(key === rmbPracticeKey && {
+        rmbPractice: rmbPracticeFrom(item.rmbPractice, previousTools.find(tool => tool.key === key)?.rmbPractice),
+      }),
+    };
   });
 }
 
@@ -133,12 +164,12 @@ function settingsFrom(input) {
   };
 }
 
-function catalogFrom(input, existingCategoryCount) {
+function catalogFrom(input, currentCategories) {
   const { revision, categories } = object(input, '平台工具目录');
   if (!Number.isSafeInteger(revision) || revision < 0 || revision === Number.MAX_SAFE_INTEGER) {
     fail('INVALID_INPUT', '平台工具目录版本无效，请刷新后重试');
   }
-  const limit = Math.max(categoryLimit, existingCategoryCount);
+  const limit = Math.max(categoryLimit, currentCategories.length);
   if (!Array.isArray(categories) || categories.length > limit) {
     fail('INVALID_INPUT', '工具分类最多添加 ' + limit + ' 个');
   }
@@ -151,7 +182,10 @@ function catalogFrom(input, existingCategoryCount) {
         fail('INVALID_INPUT', '分类标识无效或重复');
       }
       categoryIds.add(id);
-      return { id, name: text(name, '分类名称', 32, true), ...visibility(item), tools: toolsInCategory(tools) };
+      const previous = currentCategories.find(category => category.id === id);
+      return {
+        id, name: text(name, '分类名称', 32, true), ...visibility(item), tools: toolsInCategory(tools, previous?.tools),
+      };
     }),
   };
 }
@@ -175,7 +209,7 @@ async function readToolCatalog(reader) {
     revision,
     categories: categories.map(category => ({
       ...category,
-      tools: category.tools.map(tool => ({
+      tools: category.tools.map(({ rmbPractice, ...tool }) => ({
         ...tool,
         name: tool.name ?? toolName(tool.key) ?? tool.key,
         icon: tool.icon ?? '',
@@ -183,6 +217,7 @@ async function readToolCatalog(reader) {
         adEnabled: tool.adEnabled ?? false,
         adProbability: tool.adProbability ?? 0,
         teacherAdExempt: tool.teacherAdExempt ?? false,
+        ...(tool.key === rmbPracticeKey && { rmbPractice: readRmbPractice(rmbPractice) }),
       })),
     })),
   };
@@ -201,9 +236,10 @@ async function listVisibleTools(reader, role, signIcon) {
   if (!enabled) return { enabled, categories: [] };
   const categories = visibleCategories(await readToolCatalog(reader), role).map(({ id, name, tools }) => ({
     id, name,
-    tools: tools.map(({ key, name, icon, iconId, adEnabled, adProbability, teacherAdExempt }) => ({
+    tools: tools.map(({ key, name, icon, iconId, adEnabled, adProbability, teacherAdExempt, rmbPractice }) => ({
       key, name, icon, iconId, iconUrl: iconId ? signIcon(iconId) : '',
       adEnabled: adsEnabled && adEnabled, adProbability, teacherAdExempt,
+      ...(rmbPractice && { rmbPractice }),
     })),
   }));
   return { enabled, categories };
@@ -247,7 +283,7 @@ function createAdminTools(store, { mediaStorage } = {}) {
     },
     async saveCatalog(input) {
       const current = await store.getPlatformToolCatalog();
-      const settings = catalogFrom(input, current.categories.length);
+      const settings = catalogFrom(input, current.categories);
       return { settings: await store.updatePlatformToolCatalog(settings), availableTools, iconOptions };
     },
     async uploadIcon(buffer) {
