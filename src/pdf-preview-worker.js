@@ -1,6 +1,6 @@
 'use strict';
 
-const { dirname, join, sep } = require('node:path');
+const { dirname, join } = require('node:path');
 const { parentPort, workerData } = require('node:worker_threads');
 const { GlobalFonts } = require('@napi-rs/canvas');
 
@@ -17,10 +17,11 @@ async function renderPage() {
   try {
     task = getDocument({
       data: workerData.pdf,
-      cMapUrl: join(pdfjsDirectory, 'cmaps') + sep,
+      // PDF.js requires a trailing forward slash even on native Windows paths.
+      cMapUrl: join(pdfjsDirectory, 'cmaps') + '/',
       cMapPacked: true,
-      standardFontDataUrl: join(pdfjsDirectory, 'standard_fonts') + sep,
-      wasmUrl: join(pdfjsDirectory, 'wasm') + sep,
+      standardFontDataUrl: join(pdfjsDirectory, 'standard_fonts') + '/',
+      wasmUrl: join(pdfjsDirectory, 'wasm') + '/',
       useSystemFonts: true,
       isEvalSupported: false,
       stopAtErrors: true,

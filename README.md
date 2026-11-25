@@ -4,7 +4,7 @@
 
 ## Mac 本机联调
 
-在后端目录执行 `npm ci`，然后运行 `npm run dev`。微信开发者工具的模拟器会访问 `http://127.0.0.1:3000`，前端的 `apiOrigin` 保持为空即可。涉及本机 HTTP 时，在开发者工具的本地设置中启用开发环境跳过域名校验。 [微信网络文档](https://developers.weixin.qq.com/miniprogram/dev/framework/ability/network.html)
+在后端目录执行 `npm ci`，然后运行 `npm run dev`。微信开发者工具的开发版默认访问 `http://127.0.0.1:3000`。涉及本机 HTTP 时，在开发者工具的本地设置中启用开发环境跳过域名校验。 [微信网络文档](https://developers.weixin.qq.com/miniprogram/dev/framework/ability/network.html)
 
 开发服务默认监听本机回环地址，使用独立测试数据和教师测试身份。停止服务后可用 `npm run dev -- parent` 切换成家长，切换后在工具里重新编译小程序。需要对接真实微信身份和发码时，配置有效的本机 `.env` 并运行 `npm start`。手机体验版和正式版通过已配置的 HTTPS 域名连接。
 
@@ -32,7 +32,7 @@
 2. 将 `.env.example` 复制为 `.env`。填写同一微信小程序的 `WX_APPID` 和 `WX_APP_SECRET`，把 `PUBLIC_ORIGIN` 改为面向小程序的实际 HTTPS 根域名。运行 `.env.example` 内的命令生成 `MEDIA_TICKET_KEY`。凭据只保存在服务器。
 3. 在宝塔的 Node 项目管理器或系统服务中使用项目目录作为工作目录，启动命令为 `npm start`。先用 `http://127.0.0.1:3000/healthz` 检查服务。提供商镜像未安装 Node 项目管理器时，也可使用可持续运行的系统服务运行同一命令。
 4. 在宝塔创建 HTTPS 站点，将访问转发到 `http://127.0.0.1:3000`。使用单个 Node 进程。代理允许至少 12 MiB 的请求体，并关闭对 `/api/v1/media/` URL 的访问日志和缓存。图片链接是临时访问凭证。站点的公开文件目录与 `DATA_DIR` 保持分离。
-5. 在微信公众平台把该 HTTPS 域名加入小程序的 `request`、`uploadFile` 和 `downloadFile` 合法域名。然后在小程序项目 `miniprogram/config.js` 填写同一个 `apiOrigin`。开发者工具本机联调可访问 `http://127.0.0.1:3000`，真机应使用已配置的 HTTPS 域名。 [微信网络文档](https://developers.weixin.qq.com/miniprogram/dev/framework/ability/network.html)
+5. 将各环境的 `PUBLIC_ORIGIN` 对应到小程序项目 `miniprogram/config.js` 的 `apiOrigins`。微信体验版 (`trial`) 对应测试环境，正式版 (`release`) 对应生产环境。将两个 HTTPS 域名都加入微信公众平台的 `request`、`uploadFile` 和 `downloadFile` 合法域名。 [微信网络文档](https://developers.weixin.qq.com/miniprogram/dev/framework/ability/network.html)
 
 Nginx 反向代理时可选用下列配置片段。宝塔已生成同类 `location` 时，在现有规则上调整；Windows 使用 IIS 等代理时，配置同等的反向代理和请求体大小即可。
 
