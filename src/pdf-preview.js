@@ -11,7 +11,7 @@ const workerLimit = 2;
 const toolKeys = new Set([
   'sst-make', 'zitie-strokes', 'zitie-hanzi', 'zitie-number',
   'zitie-pinyin', 'zitie-letters', 'zitie-words',
-  'sd-make', 'pybz', 'kpyxhz',
+  'sd-make', 'pybz', 'kpyxhz', 'handwriting-erase',
 ]);
 const idPattern = /^[A-Za-z0-9_-]{1,64}$/;
 const errorDetails = {

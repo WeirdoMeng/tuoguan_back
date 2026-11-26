@@ -8,12 +8,16 @@ const { createWeChat } = require('./wechat');
 const { createMediaStorage } = require('./media');
 const { createHttpApp } = require('./http');
 const { createAdminRouter } = require('./admin-http');
+const { createPhotoSolving } = require('./photo-solving');
+const { createPhotoSolvingSettings } = require('./photo-solving-settings');
 
 async function main() {
   const environment = loadEnv();
   const config = configFrom(environment);
   await mkdir(config.directory, { recursive: true, mode: 0o700 });
   const store = openStore({ filename: path.join(config.directory, 'tuoguan.sqlite') });
+  const photoSolvingSettings = createPhotoSolvingSettings(config.directory);
+  const photoSolving = createPhotoSolving({ settings: photoSolvingSettings });
   const wechat = createWeChat(config);
   const mediaStorage = createMediaStorage({
     directory: path.join(config.directory, 'media'),
@@ -27,12 +31,13 @@ async function main() {
       passwordHash: environment.ADMIN_PASSWORD_HASH,
       qrCode: wechat.qrCode,
       mediaStorage,
+      photoSolvingSettings,
       secure: config.publicOrigin.startsWith('https:'),
       origins: [config.publicOrigin],
     })
     : undefined;
   const adminWebDirectory = environment.ADMIN_WEB_DIR ? path.resolve(environment.ADMIN_WEB_DIR) : undefined;
-  const app = createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirectory, onError: (error) => {
+  const app = createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirectory, photoSolving, onError: (error) => {
     const code = typeof error?.code === 'string' && /^[A-Z0-9_]{1,70}$/.test(error.code) ? error.code : 'INTERNAL';
     console.error('请求处理失败', code);
   } });

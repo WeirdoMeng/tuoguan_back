@@ -1,9 +1,9 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { randomBytes } = require('node:crypto');
+const { createCipheriv, randomBytes } = require('node:crypto');
 const { once } = require('node:events');
-const { mkdtemp, rm } = require('node:fs/promises');
+const { mkdtemp, readFile, rm, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
@@ -11,10 +11,13 @@ const test = require('node:test');
 const express = require('express');
 const { hashAdminPassword } = require('../src/admin-auth');
 const { createAdminRouter } = require('../src/admin-http');
+const { createPhotoSolvingSettings } = require('../src/photo-solving-settings');
 const { collections, newId, setDocument } = require('../src/business-database');
 const { openStore } = require('../src/store');
 
 test('机构后台权限按机构和菜单隔离，授权变更和停用对已有会话立即生效', async (t) => {
+  const photoSolvingDirectory = await mkdtemp(join(tmpdir(), 'tuoguan-photo-solving-admin-'));
+  t.after(() => rm(photoSolvingDirectory, { recursive: true, force: true }));
   const store = openStore({ filename: ':memory:' });
   t.after(() => store.close());
   const platform = { username: 'fixture-admin', password: randomBytes(24).toString('base64url') };
@@ -22,7 +25,7 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
   const app = express();
   app.use('/admin-api', createAdminRouter({
     store, username: platform.username, passwordHash: await hashAdminPassword(platform.password),
-    secure: false, origins: [],
+    secure: false, origins: [], photoSolvingSettings: createPhotoSolvingSettings(photoSolvingDirectory),
   }));
   const server = app.listen(0, '127.0.0.1');
   t.after(() => new Promise((resolve) => server.close(resolve)));
@@ -69,6 +72,78 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
   const { cookie: institutionCookie, data: session } = await request('POST', '/session', { body: institution });
   assert.deepEqual(session, {
     username: institution.username, role: 'institution', organizationIds: ['alpha'], menuKeys: ['personnel'],
+  });
+  await t.test('解题服务凭据仅超级管理员可查看和修改', async () => {
+    const path = '/tools/photo-solving';
+    const input = { enabled: true, botId: '123456789', accessKeyId: 'fixture-ak' };
+    const credentials = { ...input, secretAccessKey: randomBytes(24).toString('base64url') };
+    await request('GET', path, { status: 401, code: 'UNAUTHENTICATED' });
+    await request('GET', path, { cookie: institutionCookie, status: 403, code: 'FORBIDDEN' });
+    await request('PUT', path, { cookie: institutionCookie, body: credentials, status: 403, code: 'FORBIDDEN' });
+    const cookie = platformCookie;
+    await request('PUT', path, { cookie, body: input, status: 400, code: 'INVALID_INPUT' });
+    const saved = await request('PUT', path, { cookie, body: credentials });
+    assert.deepEqual(saved.data, {
+      ...credentials, secretConfigured: true, youdaoAppId: '', youdaoAppSecret: '', hasYoudaoAppSecret: false,
+      textinAppId: '', textinSecretCode: '', hasTextinSecretCode: false,
+    });
+    assert.deepEqual((await request('GET', path, { cookie })).data, saved.data);
+    const disabled = await request('PUT', path, { cookie, body: { enabled: false } });
+    assert.deepEqual(disabled.data, { ...saved.data, enabled: false });
+    assert.equal((await createPhotoSolvingSettings(photoSolvingDirectory).read()).secretAccessKey, credentials.secretAccessKey);
+
+    const youdaoAppId = 'fixture-youdao';
+    const youdaoAppSecret = randomBytes(24).toString('base64url');
+    await request('PUT', path, { cookie, body: { youdaoAppId }, status: 400, code: 'INVALID_INPUT' });
+    await request('PUT', path, { cookie, body: { youdaoAppSecret }, status: 400, code: 'INVALID_INPUT' });
+    const youdao = (await request('PUT', path, { cookie, body: { youdaoAppId, youdaoAppSecret } })).data;
+    assert.deepEqual(youdao, { ...disabled.data, youdaoAppId, youdaoAppSecret, hasYoudaoAppSecret: true });
+    assert.deepEqual((await request('GET', path, { cookie })).data, youdao);
+    assert.equal((await request('GET', path, { status: 401, code: 'UNAUTHENTICATED' })).data, undefined);
+    assert.equal((await request('GET', path, { cookie: institutionCookie, status: 403, code: 'FORBIDDEN' })).data, undefined);
+    assert.deepEqual((await request('PUT', path, { cookie, body: { botId: input.botId, youdaoAppSecret: '' } })).data, youdao);
+    assert.equal((await createPhotoSolvingSettings(photoSolvingDirectory).read()).youdaoAppSecret, youdaoAppSecret);
+    assert.equal((await readFile(join(photoSolvingDirectory, 'photo-solving', 'settings.enc'))).includes(youdaoAppSecret), false);
+    await request('PUT', path, { cookie, body: { youdaoAppId: 'replacement' }, status: 400, code: 'INVALID_INPUT' });
+    assert.deepEqual((await request('PUT', path, { cookie, body: { youdaoAppId: '' } })).data, disabled.data);
+    assert.equal((await createPhotoSolvingSettings(photoSolvingDirectory).read()).youdaoAppSecret, '');
+
+    const textinAppId = 'fixture-textin';
+    const textinSecretCode = randomBytes(24).toString('base64url');
+    const textinCredentials = { textinAppId, textinSecretCode };
+    await request('PUT', path, { cookie, body: { textinAppId }, status: 400, code: 'INVALID_INPUT' });
+    await request('PUT', path, { cookie, body: { textinSecretCode }, status: 400, code: 'INVALID_INPUT' });
+    await request('PUT', path, { cookie: institutionCookie, body: textinCredentials, status: 403, code: 'FORBIDDEN' });
+    const textin = { ...disabled.data, ...textinCredentials, hasTextinSecretCode: true };
+    assert.deepEqual((await request('PUT', path, { cookie, body: textinCredentials })).data, textin);
+    assert.deepEqual((await request('GET', path, { cookie })).data, textin);
+    assert.deepEqual((await request('PUT', path, { cookie, body: { textinAppId, textinSecretCode: '' } })).data, textin);
+    await request('PUT', path, { cookie, body: { textinAppId: 'replacement' }, status: 400, code: 'INVALID_INPUT' });
+    const settings = createPhotoSolvingSettings(photoSolvingDirectory);
+    const encrypted = join(photoSolvingDirectory, 'photo-solving', 'settings.enc');
+    const stored = await settings.read();
+    assert.equal(stored.textinSecretCode, textinSecretCode);
+    assert.equal((await readFile(encrypted)).includes(textinSecretCode), false);
+
+    // Preserve existing encrypted accounts across removal of the legacy provider setting.
+    const key = await readFile(join(photoSolvingDirectory, 'photo-solving', 'settings.key'));
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, nonce);
+    const legacy = { ...stored, handwritingEraseProvider: 'youdao', youdaoAppId, youdaoAppSecret };
+    const ciphertext = Buffer.concat([cipher.update(JSON.stringify(legacy), 'utf8'), cipher.final()]);
+    await writeFile(encrypted, Buffer.concat([nonce, cipher.getAuthTag(), ciphertext]));
+    const migrated = { ...youdao, ...textinCredentials, hasTextinSecretCode: true };
+    assert.deepEqual((await request('GET', path, { cookie })).data, migrated);
+    assert.equal((await settings.read()).textinSecretCode, textinSecretCode);
+
+    const replacement = { textinAppId: 'replacement', textinSecretCode: randomBytes(24).toString('base64url') };
+    assert.deepEqual((await request('PUT', path, { cookie, body: replacement })).data, {
+      ...migrated, ...replacement,
+    });
+    assert.equal((await settings.read()).textinSecretCode, replacement.textinSecretCode);
+    assert.deepEqual((await request('PUT', path, { cookie, body: { textinAppId: '' } })).data, youdao);
+    assert.equal((await settings.read()).textinSecretCode, '');
+    assert.deepEqual((await request('GET', path, { cookie })).data, youdao);
   });
   const storedInstitution = await store.findAdminAccount(institution.username);
   await store.updateAdminAccount(institution.username, storedInstitution.revision, {

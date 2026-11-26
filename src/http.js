@@ -10,6 +10,8 @@ const { createMiniStoryRouter } = require('./story-http');
 const { BusinessError } = require('./validation');
 const { requestsPage, pageItems } = require('./pagination');
 const { parsePdfPreviewInput, renderPdfPreview, PdfPreviewError, pdfPreviewRequestLimit } = require('./pdf-preview');
+const { maxPhotoSolvingImageBytes } = require('./photo-solving');
+const { handwritingEraseKey } = require('./tools');
 
 const invalidInvite = { code: 'INVITE_INVALID', message: '二维码无效或已失效，请重新获取。' };
 const authRequired = { code: 'UNAUTHENTICATED', message: '登录已失效，请重新打开小程序。' };
@@ -46,6 +48,25 @@ function reply(res, result) {
     QR_AUTH_REQUIRED: 422,
     QR_GENERATION_FAILED: 502,
     WECHAT_UNAVAILABLE: 502,
+    PHOTO_SOLVING_UNAVAILABLE: 503,
+    PHOTO_SOLVING_CUT_DISABLED: 503,
+    PHOTO_SOLVING_UPSTREAM: 502,
+    PHOTO_SOLVING_TIMEOUT: 504,
+    PHOTO_SOLVING_FILTERED: 422,
+    PHOTO_SOLVING_STORAGE: 500,
+    PHOTO_SOLVING_PERMIT_REQUIRED: 409,
+    PHOTO_SOLVING_AD_REQUIRED: 403,
+    HANDWRITING_ERASE_UNAVAILABLE: 503,
+    HANDWRITING_ERASE_UPSTREAM: 502,
+    HANDWRITING_ERASE_TIMEOUT: 504,
+    HANDWRITING_ERASE_RATE_LIMITED: 429,
+    HANDWRITING_ERASE_PERMIT_REQUIRED: 409,
+    HANDWRITING_ERASE_AD_REQUIRED: 403,
+    HANDWRITING_RECOGNIZE_UNAVAILABLE: 503,
+    HANDWRITING_RECOGNIZE_UPSTREAM: 502,
+    HANDWRITING_RECOGNIZE_TIMEOUT: 504,
+    HANDWRITING_RECOGNIZE_RATE_LIMITED: 429,
+    IMAGE_TOO_LARGE: 413,
     INTERNAL: 500,
   }[result.error.code] || 400;
   return reject(res, status, result.error);
@@ -78,7 +99,7 @@ function limitAttempts({ limit, windowMs, now, identify }) {
   };
 }
 
-function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirectory, now = Date.now, onError = () => {} }) {
+function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirectory, photoSolving, now = Date.now, onError = () => {} }) {
   const app = express();
   const parseJson = express.json({ limit: '40kb' });
   const parsePdfPreviewJson = express.json({ limit: pdfPreviewRequestLimit });
@@ -231,6 +252,70 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
   app.use('/api/v1/meal-expenses', requireAuth, assertOrganization,
     createMealExpenseRouter({ store, mediaStorage, now, miniProgram: true }));
   app.use('/api/v1/stories', createMiniStoryRouter({ store, mediaStorage, requireAuth, assertOrganization, businessFor }));
+
+  if (photoSolving) {
+    function uploadImage(fields) {
+      const middleware = multer({
+        storage: multer.memoryStorage(),
+        limits: { fileSize: maxPhotoSolvingImageBytes + 1, files: 1, fields, fieldSize: 64, parts: fields + 2 },
+      }).single('image');
+      return (req, res, next) => middleware(req, res, error => {
+        if (error?.code === 'LIMIT_FILE_SIZE') {
+          return reject(res, 413, { code: 'IMAGE_TOO_LARGE', message: '题目图片请控制在 5 MB 以内。' });
+        }
+        return next(error);
+      });
+    }
+    const limitPhotoSolving = limitAttempts({ limit: 20, windowMs: 60000, now, identify: req => req.auth.openid });
+    const limitPhotoSolvingAccess = limitAttempts({ limit: 30, windowMs: 60000, now, identify: req => req.auth.openid });
+    function access(req, operation, toolKey, assertAvailable = photoSolving.assertAvailable) {
+      const { categoryId, submissionId } = req.body ?? {};
+      if (typeof categoryId !== 'string' || !organizationPattern.test(categoryId)) {
+        return { ok: false, error: invalidInput };
+      }
+      return businessFor(req.organization).photoSolvingAccess({ operation, categoryId, submissionId, toolKey }, req.auth.openid,
+        assertAvailable);
+    }
+    for (const operation of ['prepare', 'reward']) {
+      app.post(`/api/v1/tools/photo-solving/${operation}`, requireAuth, assertOrganization, limitPhotoSolvingAccess,
+        parseJson, async (req, res) => reply(res, await access(req, operation)));
+    }
+    for (const operation of ['cut', 'solve']) {
+      const isSolve = operation === 'solve';
+      app.post(`/api/v1/tools/photo-solving/${operation}`, requireAuth, assertOrganization, limitPhotoSolving,
+        uploadImage(isSolve ? 3 : 1), async (req, res) => {
+          const legacyMode = req.body?.mode;
+          if (isSolve && legacyMode !== undefined && legacyMode !== 'fast') {
+            return reject(res, 400, { code: 'INVALID_INPUT', message: '当前解题接口不支持此模式。' });
+          }
+          const permitted = await access(req, operation);
+          if (!permitted.ok) return reply(res, permitted);
+          if (!req.file?.size) return reject(res, 400, { code: 'INVALID_UPLOAD', message: '请选择题目照片。' });
+          return success(res, await photoSolving[operation](req.file.buffer));
+        });
+    }
+    if (photoSolving.eraseHandwriting) {
+      const allowErase = (req, operation) => access(req, operation, handwritingEraseKey, photoSolving.assertHandwritingEraseAvailable);
+      for (const operation of ['prepare', 'reward']) {
+        app.post(`/api/v1/tools/handwriting-erase/${operation}`, requireAuth, assertOrganization, limitPhotoSolvingAccess,
+          parseJson, async (req, res) => reply(res, await allowErase(req, operation)));
+      }
+      const imageOperations = [
+        ['erase', photoSolving.eraseHandwriting], ['cut', photoSolving.cutErasedPaper],
+        ['recognize', photoSolving.recognizeErasedQuestion],
+      ];
+      for (const [operation, run] of imageOperations) {
+        if (!run) continue;
+        app.post(`/api/v1/tools/handwriting-erase/${operation}`, requireAuth, assertOrganization, limitPhotoSolving,
+          uploadImage(operation === 'erase' ? 2 : 1), async (req, res) => {
+            const permitted = await allowErase(req, operation === 'recognize' ? 'cut' : operation);
+            if (!permitted.ok) return reply(res, permitted);
+            if (!req.file?.size) return reject(res, 400, { code: 'INVALID_UPLOAD', message: '请选择试卷图片。' });
+            return success(res, await run(req.file.buffer));
+          });
+      }
+    }
+  }
 
   app.post('/api/v1/tools/pdf-preview', requireAuth, assertOrganization, limitPdfPreviews, parsePdfPreviewJson, async (req, res) => {
     try {

@@ -9,7 +9,8 @@ const {
 const { createMedia } = require('./media');
 const { createHomework } = require('./homework');
 const { createPublications } = require('./publications');
-const { readToolSettings, listVisibleTools, isToolIcon, canViewToolIcon } = require('./tools');
+const { readToolSettings, listVisibleTools, isToolIcon, canViewToolIcon, photoSolvingKey, handwritingEraseKey } = require('./tools');
+const { checkPhotoSolvingSubmission, photoSolvingAllowance } = require('./photo-solving-allowance');
 const { pageItems, requestsPage } = require('./pagination');
 const { listOrganizationOptions } = require('./admin-data');
 const {
@@ -345,6 +346,26 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
     });
   }
 
+  function photoSolvingAccess({ operation, categoryId, submissionId, toolKey = photoSolvingKey }, openid, assertAvailable) {
+    return response('photoSolvingAccess', async () => {
+      trustedIdentity(openid);
+      if (operation !== 'cut') checkPhotoSolvingSubmission(submissionId, operation);
+      const erasing = toolKey === handwritingEraseKey;
+      return db.runTransaction(async (tx) => {
+        const actor = await actorFor(tx, openid);
+        member(actor);
+        const catalog = await listVisibleTools(tx, actor.role, () => '');
+        const tool = catalog.categories.find(category => category.id === categoryId)?.tools.find(item => item.key === toolKey);
+        if (!catalog.enabled || !tool) fail('FORBIDDEN', erasing ? '当前账号无法使用试卷手写擦除。' : '当前账号无法使用拍照解题。');
+        if (operation === 'cut') return;
+        if (operation === 'prepare') await assertAvailable?.();
+        return photoSolvingAllowance(erasing ? tx.handwritingEraseUsage : tx.photoSolvingUsage, {
+          actor, tool, organizationId: organization.id, categoryId, submissionId, operation, time: now(),
+        });
+      });
+    });
+  }
+
   function upload(buffer, openid) {
     return response('upload', async () => {
       trustedIdentity(openid);
@@ -405,7 +426,7 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
     });
   }
 
-  return { execute, upload, openMedia };
+  return { execute, photoSolvingAccess, upload, openMedia };
 }
 
 module.exports = { createBusiness };

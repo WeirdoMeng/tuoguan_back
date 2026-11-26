@@ -10,6 +10,8 @@ const { join } = require('node:path');
 const express = require('express');
 const { loadEnv, wechatCredentials } = require('../src/config');
 const { createHttpApp } = require('../src/http');
+const { createPhotoSolving } = require('../src/photo-solving');
+const { createPhotoSolvingSettings } = require('../src/photo-solving-settings');
 const { createMediaStorage } = require('../src/media');
 const { openStore } = require('../src/store');
 const { parentLinkId } = require('../src/enrollment');
@@ -148,6 +150,7 @@ async function main() {
         async qrCode() { throw new WeChatError('QR_GENERATION_FAILED', offlineQrMessage); },
       },
       mediaStorage: createMediaStorage({ directory: join(directory, 'media'), publicOrigin: origin, secret: randomBytes(32) }),
+      photoSolving: createPhotoSolving({ settings: createPhotoSolvingSettings(directory) }),
       onError: report,
     });
 

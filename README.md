@@ -63,6 +63,20 @@ location / {
 }
 ```
 
+## 试卷手写擦除
+
+超级管理员在「实用工具 → 平台工具目录」配置 `handwriting-erase` 的可见范围、广告开关、触发概率及教师端免广告。广告次数独立保存在 `handwritingEraseAd`，`freeUses` 默认 3 次，`rewardUses` 默认 5 次。
+
+在「三方信息管理」填写已开通「自动擦除手写文字」的合合 TextIn App ID 与 Secret Code，再保存合合配置。托管后端直接调用 `https://api.textin.com/ai/service/v1/handwritten_erase`，将清图返回给小程序。
+
+TextIn Secret Code 在服务端加密存储，平台超级管理员登录后可查看原值。App ID 不变时，Secret Code 留空保留当前密钥。更换 App ID 时同时填写新密钥，清空两项后保存可移除配置。
+
+填写有道账号可为擦除图自动框题。选题导出时，托管后端使用同一个账号的「整题识别（含公式）」处理选中的题目，小程序按选择顺序排入 A4 PDF，留出答题区域。自动切题不可用时可手动框选，单题文字或公式识别失败时使用这道题的裁剪图片。整卷导出直接使用清图。
+
+TextIn 返回 `40102` 时，核对工作台提供的 App ID 与 Secret Code。返回 `40103` 时，检查服务出口 IP 白名单。返回 `40008` 时，检查账号是否开通自动擦除手写文字。 [TextIn 官方接口文档](https://www.textin.com/document/text_auto_removal)
+
+在托管测试和生产环境分别配置该环境自己的合合账号。先在微信体验版用一张合成样卷验收上传、擦除与选题，再在正式版检查生产配置和出图效果。
+
 ## 开通机构
 
 用超级管理员账号进入网页后台，新增机构后为机构管理员账号分配管理范围。打开机构的「登记码」后，教师、家长登记码自动生成并显示在卡片上。固定码可以长期使用，也可以停用或更换。取得真实小程序码需要对接微信服务。 [微信小程序码文档](https://developers.weixin.qq.com/miniprogram/dev/server/API/qrcode-link/qr-code/api_getunlimitedqrcode.html)

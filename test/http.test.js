@@ -10,6 +10,7 @@ const { join } = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const test = require('node:test');
 const { toBuffer } = require('qrcode');
+const { createCanvas } = require('@napi-rs/canvas');
 const { hashAdminPassword } = require('../src/admin-auth');
 const { createAdminData } = require('../src/admin-data');
 const { createAdminRouter } = require('../src/admin-http');
@@ -18,6 +19,7 @@ const { createMediaStorage } = require('../src/media');
 const { openStore } = require('../src/store');
 const { createEnrollment } = require('../src/enrollment');
 const { WeChatError } = require('../src/wechat');
+const { createPhotoSolving } = require('../src/photo-solving');
 const { localQrCode, registrationQrConfig } = require('../scripts/local-registration-qr');
 
 const alpha = { id: 'alpha-center', name: '青蓝托管', ownerOpenid: 'fixture-owner-alpha' };
@@ -50,7 +52,7 @@ function rejected(result, status, code) {
   assert.equal(Object.hasOwn(result.body, 'data'), false);
 }
 
-async function fixture(t, { withAdmin = false, adminQrConfig } = {}) {
+async function fixture(t, { withAdmin = false, adminQrConfig, photoSolving } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'tuoguan-http-'));
   const filename = join(directory, 'backend.sqlite');
   const server = createServer();
@@ -104,7 +106,7 @@ async function fixture(t, { withAdmin = false, adminQrConfig } = {}) {
       store, username: adminLogin.username, passwordHash, secure: false, origins: [],
       mediaStorage, now, ...(adminQrConfig || { qrCode: wechat.qrCode }),
     }) : undefined;
-    server.on('request', createHttpApp({ store, wechat, mediaStorage, adminRouter, now, onError: (error) => unhandled.push(error) }));
+    server.on('request', createHttpApp({ store, wechat, mediaStorage, adminRouter, photoSolving, now, onError: (error) => unhandled.push(error) }));
   }
   attachApp();
 
@@ -1690,11 +1692,11 @@ test('实用工具目录由平台统一管理，机构控制入口和广告，�
   assert.deepEqual(initial.availableTools.map(({ key }) => key), [
     'focus-timer', 'unit-converter', 'date-calculator', 'image-compressor', 'sst-make',
     'zitie-strokes', 'zitie-hanzi', 'zitie-number', 'zitie-pinyin', 'zitie-letters', 'zitie-words',
-    'sd-make', 'rmb-practice', 'pybz', 'kpyxhz', 'story-library', 'idiom-stories',
+    'sd-make', 'rmb-practice', 'photo-solving', 'handwriting-erase', 'pybz', 'kpyxhz', 'story-library', 'idiom-stories',
   ]);
-  assert.deepEqual(initial.availableTools.slice(-12).map(({ name }) => name), [
+  assert.deepEqual(initial.availableTools.slice(-14).map(({ name }) => name), [
     '基础笔画', '汉字描红', '数字描红', '拼音描红', '英文字母', '英文单词',
-    '数独生成', '认识人民币', '拼音标注', '看拼音写汉字', '启蒙故事', '成语故事',
+    '数独生成', '认识人民币', '拍照解题', '试卷手写擦除', '拼音标注', '看拼音写汉字', '启蒙故事', '成语故事',
   ]);
   assert.deepEqual(initial.iconOptions.map(({ key }) => key), [
     'toolbox', 'timer', 'ruler', 'calendar', 'gallery', 'school', 'homework', 'document', 'qr', 'meal', 'message', 'search',
@@ -1875,6 +1877,417 @@ test('认识人民币的闯关数量可后台配置，旧客户端保存其他�
   assert.equal(visible[0].adProbability, 100);
   assert.equal(visible[0].teacherAdExempt, true);
   assert.equal(Object.hasOwn(visible[1], 'rmbPractice'), false);
+});
+
+test('拍照解题按机构与分类可见性授权，签名请求按预处理图读取题框及流式答案', async (t) => {
+  const providerCalls = [];
+  let enabled = false;
+  let youdaoConfig = {};
+  let youdaoResponse = { errorCode: '0', Result: { regions: [{ boundingBox: '20,30,140,30,140,210,20,210' }] } };
+  const processed = createCanvas(400, 200).toBuffer('image/png');
+  const processedImageUrl = `data:image/png;base64,${processed.toString('base64')}`;
+  const cutResults = [{ cut_points: [{ x: 40, y: 20 }, { x: 280, y: 140 }], ocr_result: { page_text: '仅供上游使用' } }];
+  let cutResponse = { Result: { cut_results: cutResults, preprocessed_image_base64: processedImageUrl, orientation: 3 } };
+  let cutStatus = 200;
+  const photoSolving = createPhotoSolving({
+    now: () => Date.UTC(2026, 10, 24, 12, 34, 56, 789),
+    settings: { read: async () => ({ enabled, botId: '123456', accessKeyId: 'fixture-key', secretAccessKey: 'fixture-secret', ...youdaoConfig }) },
+    async fetchImpl(input, options) {
+      const url = new URL(input);
+      providerCalls.push({ url, options });
+      if (url.hostname === 'openapi.youdao.com') return Response.json(youdaoResponse);
+      if (url.searchParams.get('Action') === 'EduQuestionCut') {
+        return Response.json(cutResponse, { status: cutStatus });
+      }
+      const content = Buffer.from([
+        'data: {"value_add_signal":{"learning":true},"choices":[]}\r\n\r\n',
+        'data: {"choices":[{"delta":{"content":"步骤一"}}]}\r\n\r\n',
+        'data: {"choices":[{"delta":{"content":"：结果为 12。"}}]}\n\n',
+        'data: [DONE]\n\n',
+      ].join(''));
+      const split = content.indexOf(Buffer.from('步骤一')) + 1;
+      return new Response(new ReadableStream({ start(controller) {
+        controller.enqueue(content.subarray(0, split));
+        controller.enqueue(content.subarray(split));
+        controller.close();
+      } }));
+    },
+  });
+  const f = await fixture(t, { withAdmin: true, photoSolving });
+  const teacher = await f.owner();
+  const guest = await f.login('photo-solving-guest', { organizationId: alpha.id });
+  const config = f.scope(alpha.id).collection('mmw_config').doc('utility-tools');
+  await config.set({ data: { enabled: true, revision: 1, adsEnabled: false } });
+  const login = await f.adminRequest('POST', '/session', f.adminLogin);
+  accepted(login);
+  const cookie = login.response.headers.get('set-cookie').split(';', 1)[0];
+  const tool = { key: 'photo-solving', teacherVisible: true, parentVisible: false };
+  accepted(await f.adminRequest('PUT', '/tools/catalog', {
+    revision: 0, categories: [
+      { id: 'homework', name: '作业工具', teacherVisible: true, parentVisible: true, tools: [tool] },
+      { id: 'hidden', name: '隐藏分类', teacherVisible: false, parentVisible: true, tools: [tool] },
+    ],
+  }, cookie));
+  const bytes = createCanvas(200, 300).toBuffer('image/png');
+  function upload({ operation = 'cut', categoryId = 'homework', token = teacher, org = alpha.id, image = bytes, mode } = {}) {
+    const body = new FormData();
+    body.set('categoryId', categoryId);
+    if (mode !== undefined) body.set('mode', mode);
+    body.set('image', new Blob([image], { type: 'image/png' }), 'fixture.png');
+    return f.post(`/api/v1/tools/photo-solving/${operation}`, body, token, org);
+  }
+  rejected(await upload({ token: null }), 401, 'UNAUTHENTICATED');
+  rejected(await upload({ token: guest }), 403, 'NOT_BOUND');
+  rejected(await upload({ org: beta.id }), 409, 'ORG_CHANGED');
+  rejected(await upload({ categoryId: 'hidden' }), 403, 'FORBIDDEN');
+  rejected(await upload({ categoryId: 'invalid category' }), 400, 'INVALID_INPUT');
+  rejected(await upload(), 503, 'PHOTO_SOLVING_UNAVAILABLE');
+  const intent = { categoryId: 'homework', submissionId: 'photo-solving-disabled-0001' };
+  rejected(await f.post('/api/v1/tools/photo-solving/prepare', intent, teacher, alpha.id), 503, 'PHOTO_SOLVING_UNAVAILABLE');
+  assert.equal(providerCalls.length, 0);
+  enabled = true;
+  rejected(await upload({ image: png }), 400, 'INVALID_UPLOAD');
+  assert.deepEqual(accepted(await upload()), {
+    boxes: [{ x: 0.1, y: 0.1, width: 0.6, height: 0.6 }], preprocessedImageBase64: processedImageUrl,
+  });
+  assert.deepEqual(accepted(await upload({ operation: 'solve' })), { answer: '步骤一：结果为 12。', learning: true });
+  assert.deepEqual(providerCalls.map(call => call.url.searchParams.get('Action')), ['EduQuestionCut', 'ChatCompletion']);
+  for (const call of providerCalls) {
+    assert.equal(call.url.origin, 'https://mercury.volcengineapi.com');
+    assert.equal(call.url.searchParams.get('Version'), '2026-01-01');
+    assert.equal(call.options.headers['x-date'], '20261124T123456Z');
+    assert.match(call.options.headers.authorization, /\/20261124\/cn-north-1\/ask_echo\/request[\s\S]*Signature=[a-f0-9]{64}$/);
+  }
+  const [cut, solve] = providerCalls.map(call => JSON.parse(call.options.body));
+  const imageUrl = `data:image/png;base64,${bytes.toString('base64')}`;
+  assert.deepEqual(cut, {
+    image_base64: imageUrl, cut_type: 'snap_qa', enable_image_dewarp: true, enable_orientation_classification: true,
+  });
+  assert.equal(solve.bot_id, '123456');
+  assert.equal(solve.stream, true);
+  assert.equal(solve.extension_options.learn_mode, 'auto_learning');
+  assert.equal(solve.messages[0].content.find(item => item.type === 'image_url').image_url.url, imageUrl);
+  cutResponse = { Result: { cut_results: [] } };
+  assert.deepEqual(accepted(await upload()), { boxes: [] });
+  cutResponse = { Result: { cut_results: cutResults } };
+  rejected(await upload(), 502, 'PHOTO_SOLVING_UPSTREAM');
+  cutResponse = { Result: { cut_results: cutResults, preprocessed_image_base64: processedImageUrl + '#' } };
+  rejected(await upload(), 502, 'PHOTO_SOLVING_UPSTREAM');
+  cutResponse.Result.preprocessed_image_base64 = `data:image/png;base64,${processed.subarray(0, 33).toString('base64')}`;
+  rejected(await upload(), 502, 'PHOTO_SOLVING_UPSTREAM');
+  cutResponse = { ResponseMetadata: { Error: { Code: '700400', Message: '切题功能未开启' } } };
+  const cutDisabled = await upload();
+  rejected(cutDisabled, 503, 'PHOTO_SOLVING_CUT_DISABLED');
+  assert.equal(cutDisabled.body.error.message, '自动切题暂未开通，可手动框选题目。');
+  cutStatus = 403;
+  cutResponse = { ResponseMetadata: { Error: { CodeN: 700400 } } };
+  rejected(await upload(), 503, 'PHOTO_SOLVING_CUT_DISABLED');
+  cutResponse = { ResponseMetadata: { Error: { Code: 'SignatureDoesNotMatch', Message: 'upstream private details' } } };
+  const signatureRejected = await upload();
+  rejected(signatureRejected, 502, 'PHOTO_SOLVING_UPSTREAM');
+  assert.doesNotMatch(JSON.stringify(signatureRejected.body), /upstream private details/);
+  const previousCount = providerCalls.length;
+  rejected(await upload({ operation: 'solve', mode: 'unknown' }), 400, 'INVALID_INPUT');
+  rejected(await upload({ operation: 'solve', mode: 'deep' }), 400, 'INVALID_INPUT');
+  assert.equal(providerCalls.length, previousCount);
+  assert.deepEqual(accepted(await upload({ operation: 'solve', mode: 'fast' })), { answer: '步骤一：结果为 12。', learning: true });
+  assert.equal(JSON.parse(providerCalls.at(-1).options.body).model, undefined);
+
+  youdaoConfig = { youdaoAppId: 'fixture-youdao-key', youdaoAppSecret: 'fixture-youdao-secret' };
+  assert.deepEqual(accepted(await upload()), { boxes: [{ x: 0.1, y: 0.1, width: 0.6, height: 0.6 }] });
+  assert.equal(providerCalls.at(-1).url.href, 'https://openapi.youdao.com/cut_question');
+  assert.equal(new URLSearchParams(providerCalls.at(-1).options.body).get('q'), bytes.toString('base64'));
+  youdaoResponse = { errorCode: '110' };
+  const beforeDisabled = providerCalls.length;
+  rejected(await upload(), 503, 'PHOTO_SOLVING_CUT_DISABLED');
+  assert.equal(providerCalls.length, beforeDisabled + 1);
+  assert.deepEqual(accepted(await upload({ operation: 'solve' })), { answer: '步骤一：结果为 12。', learning: true });
+  assert.equal(providerCalls.at(-1).url.searchParams.get('Action'), 'ChatCompletion');
+});
+
+test('试卷手写擦除使用合合、独立校验激励次数，选题仍用有道', async (t) => {
+  const original = createCanvas(200, 300).toBuffer('image/png');
+  const erasedCanvas = createCanvas(200, 300);
+  erasedCanvas.getContext('2d').fillRect(0, 0, 10, 10);
+  const erasedImage = erasedCanvas.toBuffer('image/png');
+  const erased = erasedImage.toString('base64');
+  const textinEndpoint = 'https://api.textin.com/ai/service/v1/handwritten_erase';
+  const youdaoCutEndpoint = 'https://openapi.youdao.com/cut_question';
+  const youdaoRecognitionEndpoint = 'https://openapi.youdao.com/ocr_formula';
+  const youdao = { youdaoAppId: 'cut-fixture', youdaoAppSecret: 'cut-fixture-secret' };
+  const textin = { textinAppId: 'textin-fixture', textinSecretCode: 'textin-secret-fixture' };
+  const calls = [];
+  let textinReply = { code: 200, result: { image: erased } };
+  let account = { ...youdao, ...textin };
+  const photoSolving = createPhotoSolving({
+    settings: { read: async () => account },
+    async fetchImpl(url, options) {
+      if (url === textinEndpoint) {
+        calls.push({ url, headers: options.headers, bytes: options.body });
+        return Response.json(textinReply);
+      }
+      calls.push({ url, params: new URLSearchParams(options.body) });
+      if (url === youdaoRecognitionEndpoint) return Response.json({ errorCode: 0, Result: { regions: [
+        { lines: [[{ type: 'text', text: '计算 ' }, { type: 'formula', text: '\\frac{1}{2}' }]] },
+      ] } });
+      assert.equal(url, youdaoCutEndpoint);
+      return Response.json({
+        errorCode: '0', Result: { regions: [{ boundingBox: '20,30,140,30,140,210,20,210' }] },
+      });
+    },
+  });
+  const f = await fixture(t, { withAdmin: true, photoSolving });
+  const teacher = await f.owner();
+  await f.scope(alpha.id).collection('mmw_config').doc('utility-tools')
+    .set({ data: { enabled: true, revision: 1, adsEnabled: true } });
+  const login = await f.adminRequest('POST', '/session', f.adminLogin);
+  accepted(login);
+  const cookie = login.response.headers.get('set-cookie').split(';', 1)[0];
+  const ads = { freeUses: 1, rewardUses: 3 };
+  accepted(await f.adminRequest('PUT', '/tools/catalog', {
+    revision: 0, categories: [{
+      id: 'homework', name: '作业工具', teacherVisible: true, parentVisible: true, tools: [
+        { key: 'photo-solving', teacherVisible: true, parentVisible: true },
+        { key: 'handwriting-erase', teacherVisible: true, parentVisible: false, adEnabled: true,
+          adProbability: 100, handwritingEraseAd: ads },
+      ],
+    }],
+  }, cookie));
+  const catalog = await f.good(teacher, 'listTools', {}, alpha.id);
+  assert.deepEqual(catalog.categories[0].tools.find(tool => tool.key === 'handwriting-erase').handwritingEraseAd, ads);
+  const first = 'erase-fixture-submission-first';
+  const second = 'erase-fixture-submission-second';
+  const third = 'erase-fixture-submission-third';
+  const request = (operation, submissionId) => f.post('/api/v1/tools/handwriting-erase/' + operation,
+    { categoryId: 'homework', submissionId }, teacher, alpha.id);
+  function upload(operation, submissionId, image = original) {
+    const body = new FormData();
+    body.set('categoryId', 'homework');
+    if (submissionId) body.set('submissionId', submissionId);
+    body.set('image', new Blob([image], { type: 'image/png' }), 'worksheet.png');
+    return f.post('/api/v1/tools/handwriting-erase/' + operation, body, teacher, alpha.id);
+  }
+
+  rejected(await upload('erase', first), 409, 'HANDWRITING_ERASE_PERMIT_REQUIRED');
+  assert.deepEqual(accepted(await request('prepare', first)), { state: 'ready', rewardUses: 3, remaining: 0 });
+  assert.deepEqual(accepted(await request('prepare', first)), { state: 'ready', rewardUses: 3, remaining: 0 });
+  assert.deepEqual(accepted(await upload('erase', first)), { imageBase64: 'data:image/png;base64,' + erased });
+  assert.deepEqual(calls, [{
+    url: textinEndpoint, bytes: original,
+    headers: { 'content-type': 'application/octet-stream', 'x-ti-app-id': textin.textinAppId, 'x-ti-secret-code': textin.textinSecretCode },
+  }]);
+  assert.equal(accepted(await request('prepare', second)).state, 'ad_required');
+  rejected(await upload('erase', second), 403, 'HANDWRITING_ERASE_AD_REQUIRED');
+  const rewards = await Promise.all([request('reward', second), request('reward', second)]);
+  assert.deepEqual(rewards.map(result => accepted(result).remaining), [2, 2]);
+  assert.deepEqual(accepted(await upload('cut', undefined, erasedImage)), { boxes: [{ x: 0.1, y: 0.1, width: 0.6, height: 0.6 }] });
+  const cut = calls.at(-1);
+  assert.equal(cut.url, youdaoCutEndpoint);
+  assert.equal(cut.params.get('appKey'), youdao.youdaoAppId);
+  assert.equal(cut.params.get('signType'), 'v3');
+  assert.equal(cut.params.get('q'), erased);
+  assert.equal(cut.params.has('appSecret'), false);
+  assert.equal(await f.scope(alpha.id).photoSolvingUsage.read(alpha.ownerOpenid), null);
+  const usage = f.scope(alpha.id).handwritingEraseUsage;
+  const balance = await usage.read(alpha.ownerOpenid);
+  assert.equal(balance.freeUsed, 1);
+  assert.equal(balance.rewardUses, 2);
+
+  textinReply = { code: 40102 };
+  const beforeFailedErase = calls.length;
+  rejected(await upload('erase', second), 503, 'HANDWRITING_ERASE_UNAVAILABLE');
+  assert.deepEqual(calls.slice(beforeFailedErase).map(call => call.url), [textinEndpoint]);
+
+  account = youdao;
+  const beforeUnconfigured = calls.length;
+  rejected(await request('prepare', third), 503, 'HANDWRITING_ERASE_UNAVAILABLE');
+  rejected(await upload('erase', second), 503, 'HANDWRITING_ERASE_UNAVAILABLE');
+  assert.equal(calls.length, beforeUnconfigured);
+  assert.deepEqual(await usage.read(alpha.ownerOpenid), balance);
+  assert.deepEqual(accepted(await upload('cut', undefined, erasedImage)), { boxes: [{ x: 0.1, y: 0.1, width: 0.6, height: 0.6 }] });
+  assert.equal(calls.at(-1).url, youdaoCutEndpoint);
+
+  const recognitionPath = '/api/v1/tools/handwriting-erase/recognize';
+  rejected(await f.post(recognitionPath, new FormData(), null, alpha.id), 401, 'UNAUTHENTICATED');
+  rejected(await f.post(recognitionPath, new FormData(), teacher, beta.id), 409, 'ORG_CHANGED');
+  const recognition = accepted(await upload('recognize', undefined, erasedImage));
+  assert.equal(recognition.lines.length, 1);
+  assert.deepEqual(recognition.lines[0][0], { text: '计算 ' });
+  assert.match(recognition.lines[0][1].imageBase64, /^data:image\/png;base64,iVBORw0KGgo/);
+  const ocr = calls.at(-1);
+  assert.equal(ocr.url, youdaoRecognitionEndpoint);
+  assert.equal(ocr.params.get('appKey'), youdao.youdaoAppId);
+  assert.equal(ocr.params.get('img'), erased);
+  assert.equal(ocr.params.has('q'), false);
+  assert.deepEqual(await usage.read(alpha.ownerOpenid), balance);
+  assert.equal(await f.scope(alpha.id).photoSolvingUsage.read(alpha.ownerOpenid), null);
+
+  account = { ...youdao, ...textin };
+  textinReply = { code: 200, result: { image: erased } };
+  assert.deepEqual(accepted(await request('prepare', third)), { state: 'ready', rewardUses: 3, remaining: 1 });
+  assert.deepEqual(accepted(await upload('erase', third)), { imageBase64: 'data:image/png;base64,' + erased });
+  assert.equal(calls.at(-1).url, textinEndpoint);
+});
+
+test('试卷手写擦除已有广告提示的页面可抵扣新解锁的额度', async (t) => {
+  const erased = { imageBase64: 'data:image/png;base64,' + png.toString('base64') };
+  const f = await fixture(t, { withAdmin: true, photoSolving: { eraseHandwriting: async () => erased } });
+  const teacher = await f.owner();
+  await f.scope(alpha.id).collection('mmw_config').doc('utility-tools')
+    .set({ data: { enabled: true, adsEnabled: true } });
+  const login = await f.adminRequest('POST', '/session', f.adminLogin);
+  accepted(login);
+  const cookie = login.response.headers.get('set-cookie').split(';', 1)[0];
+  const categoryId = 'homework';
+  accepted(await f.adminRequest('PUT', '/tools/catalog', {
+    revision: 0, categories: [{
+      id: categoryId, name: '作业工具', teacherVisible: true, parentVisible: true, tools: [{
+        key: 'handwriting-erase', teacherVisible: true, parentVisible: true, adEnabled: true,
+        adProbability: 100, handwritingEraseAd: { freeUses: 1, rewardUses: 2 },
+      }],
+    }],
+  }, cookie));
+  const endpoint = '/api/v1/tools/handwriting-erase/';
+  const access = async (operation, page) => accepted(await f.post(endpoint + operation,
+    { categoryId, submissionId: 'erase-fixture-reward-page-' + page }, teacher, alpha.id));
+  const ready = { state: 'ready', rewardUses: 2, remaining: 0 };
+  const adRequired = { ...ready, state: 'ad_required' };
+  const rewarded = { ...ready, remaining: 1 };
+
+  assert.deepEqual(await access('prepare', 'previous'), ready);
+  assert.deepEqual(await access('prepare', 1), adRequired);
+  assert.deepEqual(await access('reward', 1), rewarded);
+  assert.deepEqual(await access('prepare', 2), ready);
+  assert.deepEqual(await access('prepare', 3), adRequired);
+  assert.deepEqual(await access('prepare', 4), adRequired);
+  assert.deepEqual(await access('reward', 3), rewarded);
+
+  const fourthPage = await Promise.all([access('prepare', 4), access('prepare', 4)]);
+  assert.deepEqual(fourthPage, [ready, ready]);
+  assert.deepEqual(await access('reward', 4), ready);
+  const upload = new FormData();
+  upload.set('categoryId', categoryId);
+  upload.set('submissionId', 'erase-fixture-reward-page-4');
+  upload.set('image', new Blob([png], { type: 'image/png' }), 'worksheet.png');
+  assert.deepEqual(accepted(await f.post(endpoint + 'erase', upload, teacher, alpha.id)), erased);
+  assert.deepEqual(await access('prepare', 5), adRequired);
+  const usage = f.scope(alpha.id).handwritingEraseUsage;
+  assert.deepEqual(await usage.read(alpha.ownerOpenid), { freeUsed: 1, rewardUses: 0 });
+});
+
+test('拍照解题次数跨机构持久化并按一次提交扣减，激励挑战并发完成只入账一次', async (t) => {
+  const f = await fixture(t, { withAdmin: true, photoSolving: { solve: async () => ({ answer: '解题完成' }) } });
+  const teacher = await f.owner();
+  const guest = await f.login('fixture-photo-guest');
+  await f.scope(beta.id).collection('mmw_accounts').doc(alpha.ownerOpenid).set({ data: { role: 'teacher', active: true } });
+  const sameAccount = await f.login(alpha.ownerOpenid, { organizationId: beta.id });
+  const otherAccount = await f.owner(beta);
+  const config = (org) => f.scope(org).collection('mmw_config').doc('utility-tools');
+  await config(alpha.id).set({ data: { enabled: true, adsEnabled: true } });
+  await config(beta.id).set({ data: { enabled: true, adsEnabled: true } });
+  let cookie;
+  async function loginAdmin() {
+    const response = await f.adminRequest('POST', '/session', f.adminLogin);
+    accepted(response);
+    cookie = response.response.headers.get('set-cookie').split(';', 1)[0];
+  }
+  await loginAdmin();
+  let revision = 0;
+  async function saveTool(changes, valid = true) {
+    const tool = {
+      key: 'photo-solving', teacherVisible: true, parentVisible: true, adEnabled: true, adProbability: 100, ...changes,
+    };
+    const result = await f.adminRequest('PUT', '/tools/catalog', {
+      revision, categories: [{ id: 'homework', name: '作业工具', teacherVisible: true, parentVisible: true, tools: [tool] }],
+    }, cookie);
+    if (!valid) { rejected(result, 400, 'INVALID_INPUT'); return; }
+    const { settings } = accepted(result);
+    revision = settings.revision;
+    return settings.categories[0].tools[0].photoSolvingAd;
+  }
+  await saveTool({ photoSolvingAd: { freeUses: 101, rewardUses: 3 } }, false);
+  await saveTool({ photoSolvingAd: { freeUses: 2, rewardUses: 0 } }, false);
+  assert.deepEqual(await saveTool(), { freeUses: 3, rewardUses: 5 });
+  assert.deepEqual(await saveTool({ photoSolvingAd: { freeUses: 2, rewardUses: 3 } }), { freeUses: 2, rewardUses: 3 });
+  assert.deepEqual(await saveTool(), { freeUses: 2, rewardUses: 3 });
+  const submissionId = (number) => 'fixture-photo-submission-' + number;
+  const send = (operation, number, token = teacher, org = alpha.id) => f.post(`/api/v1/tools/photo-solving/${operation}`, {
+    categoryId: 'homework', submissionId: submissionId(number),
+  }, token, org);
+  const prepare = (number, ...args) => send('prepare', number, ...args);
+  const reward = (number, ...args) => send('reward', number, ...args);
+  function solve(number) {
+    const body = new FormData();
+    body.set('categoryId', 'homework');
+    if (number !== undefined) body.set('submissionId', submissionId(number));
+    body.set('image', new Blob([png], { type: 'image/png' }), 'test.png');
+    return f.post('/api/v1/tools/photo-solving/solve', body, teacher, alpha.id);
+  }
+  const ready = (remaining, rewardUses = 3) => ({ state: 'ready', rewardUses, remaining });
+  const needsAd = (rewardUses) => ({ state: 'ad_required', rewardUses, remaining: 0 });
+
+  rejected(await prepare(1, guest), 403, 'NOT_BOUND');
+  rejected(await solve(), 409, 'PHOTO_SOLVING_PERMIT_REQUIRED');
+  rejected(await reward(1), 409, 'PHOTO_SOLVING_PERMIT_REQUIRED');
+  const duplicateFree = await Promise.all([prepare(1), prepare(1)]);
+  assert.deepEqual(duplicateFree.map(accepted), [ready(1), ready(1)]);
+  assert.deepEqual((await Promise.all([solve(1), solve(1)])).map(accepted), [{ answer: '解题完成' }, { answer: '解题完成' }]);
+  rejected(await prepare(1, sameAccount, beta.id), 409, 'PHOTO_SOLVING_PERMIT_REQUIRED');
+  assert.deepEqual(accepted(await prepare(1, otherAccount, beta.id)), ready(1));
+  assert.deepEqual(accepted(await prepare(2, sameAccount, beta.id)), ready(0));
+  assert.deepEqual(accepted(await prepare(3)), needsAd(3));
+  rejected(await solve(3), 403, 'PHOTO_SOLVING_AD_REQUIRED');
+  await saveTool({ photoSolvingAd: { freeUses: 2, rewardUses: 7 } });
+  assert.deepEqual(accepted(await prepare(3)), needsAd(3));
+  const duplicateReward = await Promise.all([reward(3), reward(3)]);
+  assert.deepEqual(duplicateReward.map(accepted), [ready(2), ready(2)]);
+  accepted(await solve(3));
+  await f.reopenStore();
+  await loginAdmin();
+  assert.deepEqual(accepted(await prepare(4)), ready(1, 7));
+  assert.deepEqual(accepted(await prepare(5)), ready(0, 7));
+  assert.deepEqual(accepted(await prepare(6)), needsAd(7));
+  f.advance(24 * 60 * 60 * 1000 + 1);
+  rejected(await solve(3), 409, 'PHOTO_SOLVING_PERMIT_REQUIRED');
+  rejected(await reward(6), 409, 'PHOTO_SOLVING_PERMIT_REQUIRED');
+  assert.deepEqual(accepted(await prepare(7)), needsAd(7));
+
+  await loginAdmin();
+  await saveTool({ teacherAdExempt: true, photoSolvingAd: { freeUses: 4, rewardUses: 7 } });
+  assert.deepEqual(accepted(await prepare(7)), { ...ready(2, 7), exempt: true });
+  accepted(await solve());
+  const parent = await f.login('fixture-photo-parent');
+  await f.joinOrganization(teacher, parent, alpha.id, 'parent');
+  assert.deepEqual(accepted(await prepare(8, parent)), ready(3, 7));
+  await saveTool({ adProbability: 0 });
+  assert.deepEqual(accepted(await prepare(9)), { ...ready(2, 7), exempt: true });
+  await saveTool({ adEnabled: false });
+  assert.deepEqual(accepted(await prepare(10)), { ...ready(2, 7), exempt: true });
+  await saveTool();
+  await config(alpha.id).set({ data: { enabled: true, adsEnabled: false } });
+  assert.deepEqual(accepted(await prepare(11)), { ...ready(2, 7), exempt: true });
+  await config(alpha.id).set({ data: { enabled: true, adsEnabled: true } });
+  accepted(await solve(11));
+  assert.deepEqual(accepted(await prepare(12)), ready(1, 7));
+  assert.deepEqual(accepted(await prepare(13)), ready(0, 7));
+  assert.deepEqual(accepted(await prepare(14)), needsAd(7));
+  await config(alpha.id).set({ data: { enabled: true, adsEnabled: false } });
+  assert.deepEqual(accepted(await reward(14)), { ...ready(6, 7), exempt: true });
+  await config(alpha.id).set({ data: { enabled: true, adsEnabled: true } });
+  assert.deepEqual(accepted(await prepare(15)), ready(5, 7));
+
+  await t.test('次数用完才抽概率，未命中只放行本次且重试沿用相同结果', async (t) => {
+    await saveTool({ adProbability: 35, photoSolvingAd: { freeUses: 0, rewardUses: 5 } });
+    const roll = t.mock.method(require('node:crypto'), 'randomInt', () => 95);
+    const fresh = await f.login('fixture-photo-probability');
+    await f.joinOrganization(teacher, fresh, alpha.id, 'teacher');
+    assert.deepEqual(accepted(await prepare(16, fresh)), ready(0, 5));
+    assert.deepEqual(accepted(await prepare(16, fresh)), ready(0, 5));
+    assert.equal(roll.mock.callCount(), 1);
+    roll.mock.mockImplementation(() => 15);
+    assert.deepEqual(accepted(await prepare(17, fresh)), needsAd(5));
+    assert.equal(roll.mock.callCount(), 2);
+  });
 });
 
 function previewFixturePdf() {

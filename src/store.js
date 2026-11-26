@@ -19,6 +19,24 @@ const storyAdEnabledColumn = 'ad_enabled INTEGER NOT NULL DEFAULT 0 CHECK (ad_en
 const storyAdProbabilityColumn = 'ad_probability INTEGER NOT NULL DEFAULT 0 CHECK (ad_probability BETWEEN 0 AND 100)';
 const storyToolColumn = `tool_key TEXT NOT NULL DEFAULT '${storyToolKey}' CHECK (tool_key IN ('${storyToolKey}', '${idiomStoryToolKey}'))`;
 const storyTranscriptColumn = "transcript TEXT NOT NULL DEFAULT ''";
+const photoToolUsageSchema = (name) => `
+  CREATE TABLE IF NOT EXISTS ${name}_usage (
+    openid TEXT PRIMARY KEY NOT NULL,
+    free_used INTEGER NOT NULL CHECK (free_used >= 0),
+    reward_uses INTEGER NOT NULL CHECK (reward_uses >= 0)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS ${name}_submissions (
+    openid TEXT NOT NULL,
+    submission_id TEXT NOT NULL,
+    organization_id TEXT NOT NULL REFERENCES organizations(id),
+    category_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('ready', 'ad_required', 'exempt')),
+    reward_uses INTEGER NOT NULL CHECK (reward_uses BETWEEN 1 AND 50),
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (openid, submission_id)
+  ) WITHOUT ROWID, STRICT;
+  CREATE INDEX IF NOT EXISTS ${name}_submissions_expiry ON ${name}_submissions (expires_at);
+`;
 const collections = new Map([
   ['mmw_config', {}],
   ['mmw_accounts', {
@@ -108,6 +126,9 @@ const schema = `
     revision INTEGER NOT NULL CHECK (revision >= 0),
     categories TEXT NOT NULL CHECK (json_valid(categories) AND json_type(categories) = 'array')
   ) STRICT;
+
+  ${photoToolUsageSchema('photo_solving')}
+  ${photoToolUsageSchema('handwriting_erase')}
 
   CREATE TABLE IF NOT EXISTS platform_tool_icons (
     id TEXT PRIMARY KEY NOT NULL,
@@ -327,6 +348,76 @@ function migratePlatformToolCatalog(connection) {
   }
 }
 
+function addPhotoSolvingToHomeworkCatalog(connection) {
+  const migration = 'photo-solving-homework-tool-v1';
+  const recorded = connection.prepare('SELECT 1 FROM schema_migrations WHERE name = ?');
+  if (recorded.get(migration)) return;
+  connection.exec('BEGIN IMMEDIATE');
+  try {
+    if (!recorded.get(migration)) {
+      const { categories: json } = connection.prepare('SELECT categories FROM platform_tool_catalog WHERE id = 1').get();
+      const categories = JSON.parse(json);
+      const existing = categories.some(category => Array.isArray(category.tools)
+        && category.tools.some(tool => tool.key === 'photo-solving'));
+      const homework = categories.find(category => category.name === '作业工具' && Array.isArray(category.tools));
+      const canInsert = !existing && homework && homework.tools.length < 30;
+      if (canInsert) {
+        homework.tools.push({
+          key: 'photo-solving',
+          name: '拍照解题',
+          icon: 'homework',
+          iconId: '',
+          parentVisible: true,
+          teacherVisible: true,
+          adEnabled: false,
+        });
+        connection.prepare('UPDATE platform_tool_catalog SET categories = ?, revision = revision + 1 WHERE id = 1')
+          .run(JSON.stringify(categories));
+      }
+      if (existing || canInsert) {
+        connection.prepare('INSERT INTO schema_migrations (name) VALUES (?)').run(migration);
+      }
+    }
+    connection.exec('COMMIT');
+  } catch (error) {
+    connection.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function addHandwritingEraseToPhotoSolvingCategory(connection) {
+  const migration = 'handwriting-erase-tool-v1';
+  const recorded = connection.prepare('SELECT 1 FROM schema_migrations WHERE name = ?');
+  if (recorded.get(migration)) return;
+  connection.exec('BEGIN IMMEDIATE');
+  try {
+    if (!recorded.get(migration)) {
+      const { categories: json } = connection.prepare('SELECT categories FROM platform_tool_catalog WHERE id = 1').get();
+      const categories = JSON.parse(json);
+      const hasTool = (category, key) => Array.isArray(category.tools) && category.tools.some(tool => tool.key === key);
+      const existing = categories.some(category => hasTool(category, 'handwriting-erase'));
+      const target = categories.find(category => hasTool(category, 'photo-solving'));
+      if (!existing && target && target.tools.length < 30) {
+        const index = target.tools.findIndex(tool => tool.key === 'photo-solving');
+        const solve = target.tools[index];
+        target.tools.splice(index + 1, 0, {
+          key: 'handwriting-erase', name: '试卷手写擦除', icon: 'homework', iconId: '',
+          parentVisible: solve.parentVisible, teacherVisible: solve.teacherVisible,
+          adEnabled: solve.adEnabled, adProbability: solve.adProbability, teacherAdExempt: solve.teacherAdExempt,
+          handwritingEraseAd: solve.photoSolvingAd,
+        });
+        connection.prepare('UPDATE platform_tool_catalog SET categories = ?, revision = revision + 1 WHERE id = 1')
+          .run(JSON.stringify(categories));
+      }
+      connection.prepare('INSERT INTO schema_migrations (name) VALUES (?)').run(migration);
+    }
+    connection.exec('COMMIT');
+  } catch (error) {
+    connection.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 function migrateMembership(connection, now) {
   const migration = 'parent-links-and-teachers-v1';
   const recorded = connection.prepare('SELECT 1 FROM schema_migrations WHERE name = ?');
@@ -515,6 +606,8 @@ function openStore({ filename, now = Date.now }) {
     connection.exec('CREATE INDEX IF NOT EXISTS stories_by_tool ON platform_stories (tool_key, sort_order, id)');
     migrateMembership(connection, now);
     migratePlatformToolCatalog(connection);
+    addPhotoSolvingToHomeworkCatalog(connection);
+    addHandwritingEraseToPhotoSolvingCategory(connection);
   } catch (error) {
     connection.close();
     throw error;
@@ -617,6 +710,39 @@ function openStore({ filename, now = Date.now }) {
     UPDATE platform_tool_catalog SET revision = revision + 1, categories = ? WHERE id = 1 AND revision = ?
     RETURNING revision
   `);
+  function photoToolUsage(name, permitCode, permitMessage) {
+    const readUsage = connection.prepare(`
+      SELECT free_used AS freeUsed, reward_uses AS rewardUses FROM ${name}_usage WHERE openid = ?
+    `);
+    const writeUsage = connection.prepare(`
+      INSERT INTO ${name}_usage (openid, free_used, reward_uses) VALUES (?, ?, ?)
+      ON CONFLICT (openid) DO UPDATE SET free_used = excluded.free_used, reward_uses = excluded.reward_uses
+    `);
+    const readSubmission = connection.prepare(`
+      SELECT organization_id AS organizationId, category_id AS categoryId, state, reward_uses AS rewardUses
+      FROM ${name}_submissions WHERE openid = ? AND submission_id = ? AND expires_at > ?
+    `);
+    const expire = connection.prepare(`DELETE FROM ${name}_submissions WHERE expires_at <= ?`);
+    const writeSubmission = connection.prepare(`
+      INSERT INTO ${name}_submissions (openid, submission_id, organization_id, category_id, state, reward_uses, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (openid, submission_id) DO UPDATE SET state = excluded.state, expires_at = excluded.expires_at
+      WHERE organization_id = excluded.organization_id AND category_id = excluded.category_id
+    `);
+    return (id, run) => ({
+      read: (openid) => run(() => plain(readUsage.get(openid))),
+      write: (openid, { freeUsed, rewardUses }) => run(() => writeUsage.run(openid, freeUsed, rewardUses)),
+      readSubmission: (openid, submissionId, time) => run(() => plain(readSubmission.get(openid, submissionId, time))),
+      writeSubmission: (openid, submissionId, { categoryId, state, rewardUses, expiresAt }, time) => run(() => {
+        expire.run(time);
+        if (!writeSubmission.run(openid, submissionId, id, categoryId, state, rewardUses, expiresAt).changes) {
+          fail(permitCode, permitMessage);
+        }
+      }),
+    });
+  }
+  const photoSolvingUsage = photoToolUsage('photo_solving', 'PHOTO_SOLVING_PERMIT_REQUIRED', '请重新提交本次解题。');
+  const handwritingEraseUsage = photoToolUsage('handwriting_erase', 'HANDWRITING_ERASE_PERMIT_REQUIRED', '请重新提交本次擦除。');
   const readPlatformToolIcon = connection.prepare(`
     SELECT storage_organization_id AS organizationId, storage_id AS id, mime FROM platform_tool_icons WHERE id = ?
   `);
@@ -742,6 +868,8 @@ function openStore({ filename, now = Date.now }) {
       command,
       getPlatformToolCatalog: () => run(platformToolCatalog),
       getPlatformToolIcon: (id) => run(() => plain(readPlatformToolIcon.get(id))),
+      photoSolvingUsage: photoSolvingUsage(id, run),
+      handwritingEraseUsage: handwritingEraseUsage(id, run),
       collection(name) {
         if (!collections.has(name)) throw new TypeError('未支持的数据集合');
         return {

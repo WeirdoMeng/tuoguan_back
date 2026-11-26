@@ -8,6 +8,7 @@ const { openStore } = require('../src/store');
 const { hashAdminPassword } = require('../src/admin-auth');
 const { createAdminRouter } = require('../src/admin-http');
 const { createMediaStorage } = require('../src/media');
+const { createPhotoSolvingSettings } = require('../src/photo-solving-settings');
 const { loadEnv } = require('../src/config');
 const { registrationQrConfig } = require('./local-registration-qr');
 
@@ -44,6 +45,7 @@ async function main() {
   });
   app.use('/admin-api', createAdminRouter({
     store, username: 'admin', passwordHash, secure: false, mediaStorage,
+    photoSolvingSettings: createPhotoSolvingSettings(directory),
     ...qrConfig,
     origins: ['http://127.0.0.1:5173', 'http://localhost:5173'],
   }));

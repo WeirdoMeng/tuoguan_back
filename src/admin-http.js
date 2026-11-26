@@ -22,6 +22,7 @@ const statuses = {
   QR_AUTH_REQUIRED: 409, QR_GENERATION_FAILED: 502, WECHAT_UNAVAILABLE: 502, QR_NOT_CONFIGURED: 503, MENU_CHANGED: 409,
   IMAGE_TOO_LARGE: 413, UNAUTHENTICATED: 401, RATE_LIMITED: 429,
   STORY_MEDIA_TOO_LARGE: 413,
+  PHOTO_SOLVING_STORAGE: 500,
 };
 
 function tokenFrom(req) {
@@ -37,7 +38,9 @@ function failure(res, status, code, message) {
   return res.status(status).json({ ok: false, error: { code, message } });
 }
 
-function createAdminRouter({ store, username, passwordHash, secure, origins, qrCode, qrMode = 'wechat', mediaStorage, now = Date.now }) {
+function createAdminRouter({
+  store, username, passwordHash, secure, origins, qrCode, qrMode = 'wechat', mediaStorage, photoSolvingSettings, now = Date.now,
+}) {
   const router = express.Router();
   const allowedOrigins = new Set(origins);
   const auth = createAdminAuth({ store, username, passwordHash, now });
@@ -89,6 +92,11 @@ function createAdminRouter({ store, username, passwordHash, secure, origins, qrC
 
   const catalogPath = '/tools/catalog';
   router.use('/stories', platformOnly, createAdminStoryRouter({ store, mediaStorage }));
+  if (photoSolvingSettings) {
+    const photoSolvingPath = '/tools/photo-solving';
+    router.get(photoSolvingPath, platformOnly, async (_req, res) => success(res, await photoSolvingSettings.describe()));
+    router.put(photoSolvingPath, platformOnly, json, async (req, res) => success(res, await photoSolvingSettings.save(req.body)));
+  }
   router.use(catalogPath, platformOnly);
   router.get(catalogPath, async (_req, res) => success(res, await tools.getCatalog()));
   router.put(catalogPath, toolSettingsJson, async (req, res) => success(res, await tools.saveCatalog(req.body)));

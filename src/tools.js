@@ -14,6 +14,8 @@ const toolIconType = 'toolIcon';
 const toolIconMimes = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const platformIconNamespace = 'platform:tool-icons';
 const rmbPracticeKey = 'rmb-practice';
+const photoSolvingKey = 'photo-solving';
+const handwritingEraseKey = 'handwriting-erase';
 const defaultBanners = {
   tools: true, profile: false, work: false, mealPost: false,
   dailyPost: false, weeklyMenu: false, toolDetail: false,
@@ -32,6 +34,8 @@ const toolNames = new Map([
   ['zitie-words', '英文单词'],
   ['sd-make', '数独生成'],
   [rmbPracticeKey, '认识人民币'],
+  [photoSolvingKey, '拍照解题'],
+  [handwritingEraseKey, '试卷手写擦除'],
   ['pybz', '拼音标注'],
   ['kpyxhz', '看拼音写汉字'],
   [storyToolKey, '启蒙故事'],
@@ -110,6 +114,22 @@ function rmbPracticeFrom(input, previous) {
   return { regularBeforeBonus, bonusOrdersPerSet };
 }
 
+function readPhotoSolvingAd(input) {
+  const { freeUses, rewardUses } = input ?? {};
+  return {
+    freeUses: practiceCount(freeUses, 0, 100) ? freeUses : 3,
+    rewardUses: practiceCount(rewardUses, 1, 50) ? rewardUses : 5,
+  };
+}
+
+function photoSolvingAdFrom(input, previous) {
+  if (input === undefined) return readPhotoSolvingAd(previous);
+  const { freeUses, rewardUses } = object(input, '工具使用次数设置');
+  if (!practiceCount(freeUses, 0, 100)) fail('INVALID_INPUT', '免费解题次数须为 0–100 的整数');
+  if (!practiceCount(rewardUses, 1, 50)) fail('INVALID_INPUT', '每次解锁次数须为 1–50 的整数');
+  return { freeUses, rewardUses };
+}
+
 function validateBanners(input) {
   const banners = object(input, '横幅广告配置');
   for (const [key, visible] of Object.entries(banners)) {
@@ -145,6 +165,12 @@ function toolsInCategory(input, previousTools = []) {
       key, name: text(name, '工具名称', 32, true), icon, iconId, ...visibility(item), ...adSettings(item),
       ...(key === rmbPracticeKey && {
         rmbPractice: rmbPracticeFrom(item.rmbPractice, previousTools.find(tool => tool.key === key)?.rmbPractice),
+      }),
+      ...(key === photoSolvingKey && {
+        photoSolvingAd: photoSolvingAdFrom(item.photoSolvingAd, previousTools.find(tool => tool.key === key)?.photoSolvingAd),
+      }),
+      ...(key === handwritingEraseKey && {
+        handwritingEraseAd: photoSolvingAdFrom(item.handwritingEraseAd, previousTools.find(tool => tool.key === key)?.handwritingEraseAd),
       }),
     };
   });
@@ -209,7 +235,7 @@ async function readToolCatalog(reader) {
     revision,
     categories: categories.map(category => ({
       ...category,
-      tools: category.tools.map(({ rmbPractice, ...tool }) => ({
+      tools: category.tools.map(({ rmbPractice, photoSolvingAd, handwritingEraseAd, ...tool }) => ({
         ...tool,
         name: tool.name ?? toolName(tool.key) ?? tool.key,
         icon: tool.icon ?? '',
@@ -218,6 +244,8 @@ async function readToolCatalog(reader) {
         adProbability: tool.adProbability ?? 0,
         teacherAdExempt: tool.teacherAdExempt ?? false,
         ...(tool.key === rmbPracticeKey && { rmbPractice: readRmbPractice(rmbPractice) }),
+        ...(tool.key === photoSolvingKey && { photoSolvingAd: readPhotoSolvingAd(photoSolvingAd) }),
+        ...(tool.key === handwritingEraseKey && { handwritingEraseAd: readPhotoSolvingAd(handwritingEraseAd) }),
       })),
     })),
   };
@@ -236,10 +264,12 @@ async function listVisibleTools(reader, role, signIcon) {
   if (!enabled) return { enabled, categories: [] };
   const categories = visibleCategories(await readToolCatalog(reader), role).map(({ id, name, tools }) => ({
     id, name,
-    tools: tools.map(({ key, name, icon, iconId, adEnabled, adProbability, teacherAdExempt, rmbPractice }) => ({
+    tools: tools.map(({ key, name, icon, iconId, adEnabled, adProbability, teacherAdExempt, rmbPractice, photoSolvingAd, handwritingEraseAd }) => ({
       key, name, icon, iconId, iconUrl: iconId ? signIcon(iconId) : '',
       adEnabled: adsEnabled && adEnabled, adProbability, teacherAdExempt,
       ...(rmbPractice && { rmbPractice }),
+      ...(photoSolvingAd && { photoSolvingAd }),
+      ...(handwritingEraseAd && { handwritingEraseAd }),
     })),
   }));
   return { enabled, categories };
@@ -312,5 +342,5 @@ function createAdminTools(store, { mediaStorage } = {}) {
 }
 
 module.exports = {
-  createAdminTools, readToolSettings, listVisibleTools, isToolIcon, canViewToolIcon, maxToolIconBytes,
+  createAdminTools, readToolSettings, listVisibleTools, isToolIcon, canViewToolIcon, maxToolIconBytes, photoSolvingKey, handwritingEraseKey,
 };
