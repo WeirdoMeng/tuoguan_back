@@ -534,8 +534,8 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
   const revoked = await request('GET', '/session', { cookie: institutionCookie });
   assert.deepEqual(revoked.data.menuKeys, []);
   const directory = await request('GET', '/organizations?page=1&pageSize=10&include=beta', { cookie: institutionCookie });
-  assert.deepEqual(directory.data.items, [{ id: 'beta', name: 'beta' }]);
-  assert.deepEqual(directory.data.selected, { id: 'beta', name: 'beta' });
+  assert.deepEqual(directory.data.items, [{ id: 'beta', code: 'beta', name: 'beta' }]);
+  assert.deepEqual(directory.data.selected, { id: 'beta', code: 'beta', name: 'beta' });
   const menuDenied = { cookie: institutionCookie, status: 403, code: 'MENU_FORBIDDEN' };
   for (const path of [
     '/organizations/beta?view=summary', '/organizations/beta/records/students',

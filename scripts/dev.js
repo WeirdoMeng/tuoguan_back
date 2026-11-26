@@ -68,10 +68,10 @@ async function publishLanKey(host, key) {
 async function seed(store) {
   if (!await store.findOrganization(organization.id)) {
     try {
-      await store.createOrganization(organization);
+      await store.createOrganization({ ...organization, reuseArchivedCode: false });
     } catch (error) {
       if (error.code !== 'ORGANIZATION_EXISTS') throw error;
-      // An archived demo still owns its ID. Keep the developer server available as a guest.
+      // Keep an archived demo out of the active data when starting the local service.
       if (!await store.findOrganization(organization.id)) return;
     }
   }

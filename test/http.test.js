@@ -1677,8 +1677,8 @@ test('实用工具目录由平台统一管理，机构控制入口和广告，�
   const mini = (token, input = {}, org = alpha.id) => f.good(token, 'listTools', input, org);
   const banners = (token, org = alpha.id) => f.good(token, 'getBannerSettings', {}, org);
   const defaultBanners = {
-    tools: true, profile: false, work: false, mealPost: false,
-    dailyPost: false, weeklyMenu: false, toolDetail: false,
+    tools: true, profile: true, work: true, mealPost: true,
+    dailyPost: true, weeklyMenu: true, toolDetail: true,
   };
 
   rejected(await f.adminRequest('GET', path(alpha.id)), 401, 'UNAUTHENTICATED');
@@ -1688,9 +1688,11 @@ test('实用工具目录由平台统一管理，机构控制入口和广告，�
   rejected(await catalog('PUT', { revision: 0, categories: [] }, managerCookie), 403, 'FORBIDDEN');
   const initial = accepted(await catalog('GET'));
   assert.deepEqual(initial.settings, { revision: 0, categories: [] });
-  assert.deepEqual(accepted(await admin('GET')).settings, {
-    enabled: false, adsEnabled: true, revision: 0, banners: defaultBanners,
-  });
+  const defaultSettings = { enabled: true, adsEnabled: true, revision: 0, banners: defaultBanners };
+  assert.deepEqual(accepted(await admin('GET')).settings, defaultSettings);
+  const { organization: created } = accepted(await f.adminRequest('POST', '/organizations',
+    { id: 'tools-defaults', name: '新建测试机构' }, platformCookie));
+  assert.deepEqual(accepted(await admin('GET', undefined, platformCookie, created.id)).settings, defaultSettings);
   assert.deepEqual(initial.availableTools.map(({ key }) => key), [
     'focus-timer', 'unit-converter', 'date-calculator', 'image-compressor', 'sst-make',
     'zitie-strokes', 'zitie-hanzi', 'zitie-number', 'zitie-pinyin', 'zitie-letters', 'zitie-words',
@@ -1708,13 +1710,13 @@ test('实用工具目录由平台统一管理，机构控制入口和广告，�
   rejected(await f.call(guest, 'getBannerSettings', {}, alpha.id), 403, 'NOT_BOUND');
   assert.deepEqual(await f.good(guest, 'listTools'), { enabled: true, categories: [] });
   assert.deepEqual(await f.good(guest, 'getBannerSettings'), {
-    banners: { ...defaultBanners, profile: true, toolDetail: true },
+    banners: { tools: true, profile: true, work: false, mealPost: false, dailyPost: false, weeklyMenu: false, toolDetail: true },
   });
   rejected(await f.call(guest, 'getDay', { date: futureDay }), 403, 'NOT_BOUND');
   rejected(await f.call(guest, 'listPosts', { type: 'meal' }), 403, 'NOT_BOUND');
   assert.deepEqual(await banners(parent), { banners: defaultBanners });
-  assert.equal((await f.good(teacher, 'getSession')).toolsEnabled, false);
-  assert.deepEqual(await mini(parent), { enabled: false, categories: [] });
+  assert.equal((await f.good(teacher, 'getSession')).toolsEnabled, true);
+  assert.deepEqual(await mini(parent), { enabled: true, categories: [] });
 
   rejected(await f.adminRequest('PATCH', '/accounts/' + manager.username, { menuKeys: ['tools'] }, platformCookie),
     400, 'INVALID_INPUT');
@@ -1763,7 +1765,7 @@ test('实用工具目录由平台统一管理，机构控制入口和广告，�
     rejected(await admin('PUT', { ...organizationDraft, banners: invalidBanners }), 400, 'INVALID_INPUT');
   }
 
-  const bannerChanges = { tools: false, profile: true, weeklyMenu: true };
+  const bannerChanges = { tools: false, work: false };
   const configuredBanners = { ...defaultBanners, ...bannerChanges };
   const saved = accepted(await catalog('PUT', draft));
   assert.equal(saved.settings.revision, 1);
@@ -1795,10 +1797,8 @@ test('实用工具目录由平台统一管理，机构控制入口和广告，�
   ] });
   rejected(await f.call(parent, 'listTools', {}, beta.id), 409, 'ORG_CHANGED');
   rejected(await f.call(parent, 'getBannerSettings', {}, beta.id), 409, 'ORG_CHANGED');
-  assert.equal((await f.good(parent, 'selectOrganization', { organizationId: beta.id })).toolsEnabled, false);
-  assert.deepEqual(await mini(parent, {}, beta.id), { enabled: false, categories: [] });
+  assert.equal((await f.good(parent, 'selectOrganization', { organizationId: beta.id })).toolsEnabled, true);
   assert.deepEqual(await banners(parent, beta.id), { banners: defaultBanners });
-  accepted(await admin('PUT', organizationDraft, platformCookie, beta.id));
   const betaTools = await mini(parent, {}, beta.id);
   assert.deepEqual(await f.good(guest, 'listTools'), betaTools);
   assert.deepEqual(await f.good(parent, 'listTools'), betaTools);

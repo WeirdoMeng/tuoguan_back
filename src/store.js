@@ -11,9 +11,11 @@ const { contacts } = require('./enrollment');
 const { storyToolKey, idiomStoryToolKey } = require('./story-library');
 const { fail } = require('./validation');
 const { membershipOrderSchema, migrateMembershipOrderAmounts, membershipOrders, membershipGrants } = require('./tool-membership-store');
+const { organizationToolSettingsKey, newOrganizationToolSettings } = require('./tools');
 
 const sessionLifetime = 7 * 24 * 60 * 60 * 1000;
 const organizationsFields = 'organization.id, organization.name, organization.owner_openid AS ownerOpenid';
+const organizationCodeField = 'COALESCE(organization.code, organization.id) AS code';
 const sessionFields = 'id, openid, organization_id AS organizationId, expires_at AS expiresAt';
 const adminMenuColumn = `menu_keys TEXT NOT NULL DEFAULT '${JSON.stringify(defaultAdminMenuKeys)}'
   CHECK (json_valid(menu_keys) AND json_type(menu_keys) = 'array')`;
@@ -120,7 +122,8 @@ const schema = `
     id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL,
     owner_openid TEXT NOT NULL,
-    archived_at INTEGER
+    archived_at INTEGER,
+    code TEXT
   ) STRICT;
   CREATE INDEX IF NOT EXISTS organizations_owner ON organizations (owner_openid);
 
@@ -265,13 +268,14 @@ function membershipOrderStudent({ parentLink, parentProfile, ...student }) {
     .map(([key, value]) => [key, typeof value === 'string' ? value : ''])) };
 }
 
-function migrateOrganizationArchive(connection) {
-  const hasArchiveColumn = () => connection.prepare('PRAGMA table_info(organizations)').all()
-    .some(({ name }) => name === 'archived_at');
-  if (hasArchiveColumn()) return;
+function migrateOrganizations(connection) {
   connection.exec('BEGIN IMMEDIATE');
   try {
-    if (!hasArchiveColumn()) connection.exec('ALTER TABLE organizations ADD COLUMN archived_at INTEGER');
+    const columns = connection.prepare('PRAGMA table_info(organizations)').all().map(({ name }) => name);
+    if (!columns.includes('archived_at')) connection.exec('ALTER TABLE organizations ADD COLUMN archived_at INTEGER');
+    if (!columns.includes('code')) connection.exec('ALTER TABLE organizations ADD COLUMN code TEXT');
+    connection.exec(`CREATE UNIQUE INDEX IF NOT EXISTS active_organization_code
+      ON organizations (COALESCE(code, id)) WHERE archived_at IS NULL`);
     connection.exec('COMMIT');
   } catch (error) {
     connection.exec('ROLLBACK');
@@ -649,7 +653,7 @@ function openStore({ filename, now = Date.now }) {
     }
     connection.exec(schema);
     migratePublicToolSubmissions(connection);
-    migrateOrganizationArchive(connection);
+    migrateOrganizations(connection);
     migrateAdminMenuKeys(connection);
     migrateStoryFields(connection);
     migrateMembershipOrderAmounts(connection);
@@ -671,14 +675,16 @@ function openStore({ filename, now = Date.now }) {
     ON CONFLICT (organization_id, collection, id) DO UPDATE SET body = excluded.body
   `);
   const addOrganization = connection.prepare(`
-    INSERT INTO organizations (id, name, owner_openid) VALUES (?, ?, ?)
-    ON CONFLICT (id) DO NOTHING
+    INSERT INTO organizations (id, name, owner_openid, code) VALUES (?, ?, ?, ?)
+    ON CONFLICT DO NOTHING
   `);
+  const organizationIdExists = connection.prepare('SELECT 1 FROM organizations WHERE id = ?');
   const readOrganization = connection.prepare(
-    `SELECT ${organizationsFields} FROM organizations AS organization WHERE organization.id = ? AND organization.archived_at IS NULL`
+    `SELECT ${organizationsFields}, ${organizationCodeField}
+     FROM organizations AS organization WHERE organization.id = ? AND organization.archived_at IS NULL`
   );
   const readOrganizations = connection.prepare(`
-    SELECT ${organizationsFields},
+    SELECT ${organizationsFields}, ${organizationCodeField},
       (SELECT count(*) FROM documents AS teacher
        WHERE teacher.organization_id = organization.id AND teacher.collection = 'mmw_accounts'
          AND json_extract(teacher.body, '$.role') = 'teacher'
@@ -694,7 +700,7 @@ function openStore({ filename, now = Date.now }) {
   `);
   const updateOrganizationName = connection.prepare(`
     UPDATE organizations SET name = ? WHERE id = ? AND archived_at IS NULL
-    RETURNING id, name, owner_openid AS ownerOpenid
+    RETURNING id, COALESCE(code, id) AS code, name, owner_openid AS ownerOpenid
   `);
   const archiveOrganization = connection.prepare(`
     UPDATE organizations SET archived_at = COALESCE(archived_at, ?) WHERE id = ? RETURNING id
@@ -1065,17 +1071,21 @@ function openStore({ filename, now = Date.now }) {
       storyRecord(updateStory.get(title, description, transcript, order, Number(published), coverId, coverMime, audioId,
         Number(adEnabled), adProbability, id, toolKey, revision))),
     deleteStory: (id, toolKey = storyToolKey) => schedule(() => storyRecord(deleteStory.get(id, toolKey))),
-    createOrganization: ({ id, name, ownerOpenid = '' }) => schedule(() => inTransaction(() => {
-      organizationId(id);
+    createOrganization: ({ id: code, name, ownerOpenid = '', reuseArchivedCode = true }) => schedule(() => inTransaction(() => {
+      organizationId(code);
       const title = textKey(name, '机构名称', 80).trim();
       if (ownerOpenid) textKey(ownerOpenid, '老师标识');
-      if (!addOrganization.run(id, title, ownerOpenid).changes) {
-        const error = new Error('机构标识已存在');
+      // Preserve the original ID for existing references and give a recreated organization a fresh scope.
+      const idInUse = organizationIdExists.get(code);
+      const id = idInUse ? `org-${randomBytes(16).toString('hex')}` : code;
+      if ((!reuseArchivedCode && idInUse) || !addOrganization.run(id, title, ownerOpenid, code).changes) {
+        const error = new Error('机构编号已存在');
         error.code = 'ORGANIZATION_EXISTS';
         throw error;
       }
+      save(id, 'mmw_config', organizationToolSettingsKey, newOrganizationToolSettings);
       if (ownerOpenid) save(id, 'mmw_accounts', ownerOpenid, { role: 'teacher', active: true, createdAt: now() });
-      return { id, name: title, ownerOpenid };
+      return { id, code, name: title, ownerOpenid };
     })),
     findOrganization: (id) => schedule(() => plain(readOrganization.get(organizationId(id)))),
     listOrganizations: () => schedule(() => readOrganizations.all().map(plain)),

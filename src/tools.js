@@ -20,6 +20,10 @@ const defaultBanners = {
   tools: true, profile: false, work: false, mealPost: false,
   dailyPost: false, weeklyMenu: false, toolDetail: false,
 };
+const newOrganizationToolSettings = {
+  enabled: true, adsEnabled: true, revision: 0,
+  banners: Object.fromEntries(Object.keys(defaultBanners).map(key => [key, true])),
+};
 const publicBannerPlacements = ['tools', 'profile', 'toolDetail'];
 const publicToolSettings = {
   enabled: true,
@@ -349,5 +353,5 @@ function createAdminTools(store, { mediaStorage } = {}) {
 
 module.exports = {
   createAdminTools, readToolSettings, listVisibleTools, isToolIcon, canViewToolIcon, maxToolIconBytes, photoSolvingKey, handwritingEraseKey,
-  publicToolSettings,
+  publicToolSettings, organizationToolSettingsKey: settingsKey, newOrganizationToolSettings,
 };

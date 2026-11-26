@@ -198,7 +198,7 @@ function createAdminRouter({
     const platform = req.admin.role === 'platform';
     const { items: authorized } = await data.listOrganizations(platform ? undefined : req.admin.organizationIds);
     const items = platform || req.admin.menuKeys.includes(personnelMenuKey)
-      ? authorized : authorized.map(({ id, name }) => ({ id, name }));
+      ? authorized : authorized.map(({ id, code, name }) => ({ id, code, name }));
     if (!requestsPage(req.query)) return success(res, { items });
     const page = pageItems(items, req.query);
     const selected = items.find(({ id }) => id === req.query.include);

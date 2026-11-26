@@ -106,8 +106,8 @@ function studentView(record, teacher, boundParentContacts = []) {
   };
 }
 
-function organizationView({ id, name, teacherCount, studentCount }) {
-  return { id, name, ...(teacherCount !== undefined ? { teacherCount, studentCount } : {}) };
+function organizationView({ id, code, name, teacherCount, studentCount }) {
+  return { id, code, name, ...(teacherCount !== undefined ? { teacherCount, studentCount } : {}) };
 }
 
 function compareNames(left, right) {
@@ -240,7 +240,9 @@ function createAdminData(store, { now = Date.now, qrCode } = {}) {
     async updateOrganization(id, input) {
       const data = form(input);
       const current = await organizationFor(id);
-      if (Object.hasOwn(data, 'id') && current.id !== data.id) fail('FORBIDDEN', '机构编号创建后固定');
+      if (Object.hasOwn(data, 'id') && data.id !== current.id && data.id !== current.code) {
+        fail('FORBIDDEN', '机构编号创建后固定');
+      }
       const organization = await store.renameOrganization(current.id, text(data.name, '机构名称', 60, true));
       if (!organization) fail('NOT_FOUND', '机构不存在');
       return { organization: organizationView(organization) };
