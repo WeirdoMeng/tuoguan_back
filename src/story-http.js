@@ -3,7 +3,6 @@
 const express = require('express');
 const multer = require('multer');
 const { createStoryLibrary, storyKey, maxStoryAudioBytes } = require('./story-library');
-const { readToolSettings } = require('./tools');
 const { BusinessError, fail } = require('./validation');
 
 function success(res, data) {
@@ -66,50 +65,38 @@ function createAdminStoryRouter({ store, mediaStorage }) {
   return router;
 }
 
-function createMiniStoryRouter({ store, mediaStorage, requireAuth, assertOrganization, businessFor }) {
+function createMiniStoryRouter({ store, mediaStorage, requireAuth, toolAccess }) {
   const router = express.Router();
   const library = createStoryLibrary(store, { mediaStorage });
   const categoryPattern = /^[A-Za-z0-9_-]{1,64}$/;
 
-  async function visibleStoryTool(organization, openid, toolKey, categoryId) {
-    const tools = await businessFor(organization).execute({ action: 'listTools' }, openid);
-    if (!tools.ok || !tools.data.enabled) return null;
-    return tools.data.categories.filter(category => !categoryId || category.id === categoryId)
-      .flatMap(category => category.tools).find(tool => tool.key === toolKey);
-  }
-
-  function audience(req) {
-    return { organizationId: req.organization.id, openid: req.auth.openid };
-  }
-
   router.get('/media/:ticket', async (req, res, next) => {
     const ticket = mediaStorage?.parseStoryTicket(req.params.ticket);
-    const organization = ticket && await store.findOrganization(ticket.organizationId);
-    if (!organization) fail('NOT_FOUND', '故事媒体已失效。');
+    if (!ticket) fail('NOT_FOUND', '故事媒体已失效。');
     const asset = await library.resolveAsset(ticket.id, { publishedOnly: true });
-    if (!await visibleStoryTool(organization, ticket.openid, asset.toolKey)) fail('NOT_FOUND', '故事媒体已失效。');
+    if (!await toolAccess.canReadStory(ticket, asset.toolKey)) fail('NOT_FOUND', '故事媒体已失效。');
     return sendAsset(res, next, asset);
   });
 
-  router.use(requireAuth, assertOrganization, async (req, _res, next) => {
+  router.use(requireAuth, async (req, _res, next) => {
     const { categoryId } = req.query;
     if (typeof categoryId !== 'string' || !categoryPattern.test(categoryId)) fail('INVALID_INPUT', '故事分类不正确。');
     req.storyToolKey = storyKey(req.query.toolKey);
-    req.storyTool = await visibleStoryTool(req.organization, req.auth.openid, req.storyToolKey, categoryId);
-    if (!req.storyTool) fail('FORBIDDEN', '当前机构无法使用此故事库。');
+    req.storyAccess = await toolAccess.toolView(req.auth, req.get('x-organization-id'), categoryId, req.storyToolKey);
+    if (!req.storyAccess.tool) fail('FORBIDDEN', '当前账号无法使用此故事库。');
     next();
   });
 
   router.get('/', async (req, res) => {
     const result = await library.list(req.query, true);
-    return success(res, { ...result, items: result.items.map(story => library.miniView(story, audience(req))) });
+    return success(res, { ...result, items: result.items.map(story => library.miniView(story, req.storyAccess.audience)) });
   });
   router.get('/:id', async (req, res) => {
     const story = await library.find(req.params.id, req.storyToolKey);
     if (!story?.published) fail('NOT_FOUND', '故事已下架。');
-    const { adsEnabled } = await readToolSettings(store.scope(req.organization.id));
-    const teacherAdExempt = req.storyTool.teacherAdExempt === true;
-    return success(res, { story: library.miniView(story, audience(req), { adsEnabled, teacherAdExempt }) });
+    const { audience, adsEnabled, tool } = req.storyAccess;
+    const teacherAdExempt = tool.teacherAdExempt === true;
+    return success(res, { story: library.miniView(story, audience, { adsEnabled, teacherAdExempt }) });
   });
   return router;
 }

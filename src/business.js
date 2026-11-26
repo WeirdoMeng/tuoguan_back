@@ -9,8 +9,7 @@ const {
 const { createMedia } = require('./media');
 const { createHomework } = require('./homework');
 const { createPublications } = require('./publications');
-const { readToolSettings, listVisibleTools, isToolIcon, canViewToolIcon, photoSolvingKey, handwritingEraseKey } = require('./tools');
-const { checkPhotoSolvingSubmission, photoSolvingAllowance } = require('./photo-solving-allowance');
+const { readToolSettings, isToolIcon, canViewToolIcon } = require('./tools');
 const { pageItems, requestsPage } = require('./pagination');
 const { listOrganizationOptions } = require('./admin-data');
 const {
@@ -75,7 +74,7 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
     return {
       role: actor.role, students, student: students[0] || null,
       organization: actor.role === 'guest' ? null : publicOrganization,
-      ...(actor.role !== 'guest' ? { toolsEnabled: (await readToolSettings(db)).enabled === true } : {}),
+      toolsEnabled: actor.role === 'guest' || (await readToolSettings(db)).enabled === true,
       ...(actor.teacher ? { teacher: {
         name: actor.teacher.name || '', phone: actor.teacher.phone || '',
         canReviewEnrollment: canReviewEnrollment(actor.teacher), canManageFinance: canManageFinance(actor.teacher),
@@ -116,18 +115,6 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
 
   const handlers = {
     getSession: session,
-
-    getBannerSettings: (actor) => db.runTransaction(async (tx) => {
-      member(await actorFor(tx, actor.openid));
-      const { banners, adsEnabled } = await readToolSettings(tx);
-      return { banners: adsEnabled ? banners : Object.fromEntries(Object.keys(banners).map(key => [key, false])) };
-    }),
-
-    listTools: (actor) => db.runTransaction(async (tx) => {
-      const current = await actorFor(tx, actor.openid);
-      member(current);
-      return listVisibleTools(tx, current.role, id => media.sign(id, current.openid));
-    }),
 
     listLinkedStudents: async (actor, input) => {
       if (actor.role !== 'parent') fail('FORBIDDEN', '仅绑定家长可以查看孩子资料');
@@ -346,26 +333,6 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
     });
   }
 
-  function photoSolvingAccess({ operation, categoryId, submissionId, toolKey = photoSolvingKey }, openid, assertAvailable) {
-    return response('photoSolvingAccess', async () => {
-      trustedIdentity(openid);
-      if (operation !== 'cut') checkPhotoSolvingSubmission(submissionId, operation);
-      const erasing = toolKey === handwritingEraseKey;
-      return db.runTransaction(async (tx) => {
-        const actor = await actorFor(tx, openid);
-        member(actor);
-        const catalog = await listVisibleTools(tx, actor.role, () => '');
-        const tool = catalog.categories.find(category => category.id === categoryId)?.tools.find(item => item.key === toolKey);
-        if (!catalog.enabled || !tool) fail('FORBIDDEN', erasing ? '当前账号无法使用试卷手写擦除。' : '当前账号无法使用拍照解题。');
-        if (operation === 'cut') return;
-        if (operation === 'prepare') await assertAvailable?.();
-        return photoSolvingAllowance(erasing ? tx.handwritingEraseUsage : tx.photoSolvingUsage, {
-          actor, tool, organizationId: organization.id, categoryId, submissionId, operation, time: now(),
-        });
-      });
-    });
-  }
-
   function upload(buffer, openid) {
     return response('upload', async () => {
       trustedIdentity(openid);
@@ -426,7 +393,7 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
     });
   }
 
-  return { execute, photoSolvingAccess, upload, openMedia };
+  return { execute, upload, openMedia };
 }
 
 module.exports = { createBusiness };

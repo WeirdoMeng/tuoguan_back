@@ -347,7 +347,9 @@ test('微信身份可信，固定码登记经审核，父母和兄弟姐妹按�
 
   const formerOwner = await f.owner();
   const teacher = await f.login('fixture-teacher', { openid: alpha.ownerOpenid, role: 'owner', organizationId: alpha.id });
-  assert.deepEqual(await f.good(teacher, 'getSession'), { role: 'guest', student: null, students: [], organization: null });
+  assert.deepEqual(await f.good(teacher, 'getSession'), {
+    role: 'guest', student: null, students: [], organization: null, toolsEnabled: true,
+  });
   assert.equal((await f.good(formerOwner, 'getSession')).role, 'teacher');
   const enrollment = await f.enrollment(alpha.id);
   assert.equal((await enrollment.codes()).canGenerate, true);
@@ -1704,6 +1706,12 @@ test('实用工具目录由平台统一管理，机构控制入口和广告，�
   assert.equal(initial.iconOptions[0].name, '工具箱');
   rejected(await f.call(guest, 'listTools', {}, alpha.id), 403, 'NOT_BOUND');
   rejected(await f.call(guest, 'getBannerSettings', {}, alpha.id), 403, 'NOT_BOUND');
+  assert.deepEqual(await f.good(guest, 'listTools'), { enabled: true, categories: [] });
+  assert.deepEqual(await f.good(guest, 'getBannerSettings'), {
+    banners: { ...defaultBanners, profile: true, toolDetail: true },
+  });
+  rejected(await f.call(guest, 'getDay', { date: futureDay }), 403, 'NOT_BOUND');
+  rejected(await f.call(guest, 'listPosts', { type: 'meal' }), 403, 'NOT_BOUND');
   assert.deepEqual(await banners(parent), { banners: defaultBanners });
   assert.equal((await f.good(teacher, 'getSession')).toolsEnabled, false);
   assert.deepEqual(await mini(parent), { enabled: false, categories: [] });
@@ -1792,6 +1800,8 @@ test('实用工具目录由平台统一管理，机构控制入口和广告，�
   assert.deepEqual(await banners(parent, beta.id), { banners: defaultBanners });
   accepted(await admin('PUT', organizationDraft, platformCookie, beta.id));
   const betaTools = await mini(parent, {}, beta.id);
+  assert.deepEqual(await f.good(guest, 'listTools'), betaTools);
+  assert.deepEqual(await f.good(parent, 'listTools'), betaTools);
   assert.equal(betaTools.categories[0].tools[0].name, '学习专注钟');
   assert.equal(betaTools.categories[0].tools[0].adEnabled, true);
   await f.good(parent, 'selectOrganization', { organizationId: alpha.id });
@@ -1803,6 +1813,7 @@ test('实用工具目录由平台统一管理，机构控制入口和广告，�
   const offBanners = Object.fromEntries(Object.keys(defaultBanners).map(key => [key, false]));
   assert.deepEqual(await banners(parent), { banners: offBanners });
   assert.deepEqual(await banners(teacher), { banners: offBanners });
+  assert.deepEqual(await f.good(guest, 'listTools'), betaTools);
   const ineffectiveAds = await mini(parent);
   assert.equal(ineffectiveAds.enabled, true);
   assert.deepEqual(ineffectiveAds.categories[0].tools[0], {
@@ -2040,6 +2051,7 @@ test('试卷手写擦除使用合合、独立校验激励次数，选题仍用�
   const teacher = await f.owner();
   await f.scope(alpha.id).collection('mmw_config').doc('utility-tools')
     .set({ data: { enabled: true, revision: 1, adsEnabled: true } });
+  const guest = await f.login('erase-fixture-guest');
   const login = await f.adminRequest('POST', '/session', f.adminLogin);
   accepted(login);
   const cookie = login.response.headers.get('set-cookie').split(';', 1)[0];
@@ -2048,7 +2060,7 @@ test('试卷手写擦除使用合合、独立校验激励次数，选题仍用�
     revision: 0, categories: [{
       id: 'homework', name: '作业工具', teacherVisible: true, parentVisible: true, tools: [
         { key: 'photo-solving', teacherVisible: true, parentVisible: true },
-        { key: 'handwriting-erase', teacherVisible: true, parentVisible: false, adEnabled: true,
+        { key: 'handwriting-erase', teacherVisible: true, parentVisible: true, adEnabled: true,
           adProbability: 100, handwritingEraseAd: ads },
       ],
     }],
@@ -2058,14 +2070,14 @@ test('试卷手写擦除使用合合、独立校验激励次数，选题仍用�
   const first = 'erase-fixture-submission-first';
   const second = 'erase-fixture-submission-second';
   const third = 'erase-fixture-submission-third';
-  const request = (operation, submissionId) => f.post('/api/v1/tools/handwriting-erase/' + operation,
-    { categoryId: 'homework', submissionId }, teacher, alpha.id);
-  function upload(operation, submissionId, image = original) {
+  const request = (operation, submissionId, token = teacher, org = alpha.id) =>
+    f.post('/api/v1/tools/handwriting-erase/' + operation, { categoryId: 'homework', submissionId }, token, org);
+  function upload(operation, submissionId, image = original, token = teacher, org = alpha.id) {
     const body = new FormData();
     body.set('categoryId', 'homework');
     if (submissionId) body.set('submissionId', submissionId);
     body.set('image', new Blob([image], { type: 'image/png' }), 'worksheet.png');
-    return f.post('/api/v1/tools/handwriting-erase/' + operation, body, teacher, alpha.id);
+    return f.post('/api/v1/tools/handwriting-erase/' + operation, body, token, org);
   }
 
   rejected(await upload('erase', first), 409, 'HANDWRITING_ERASE_PERMIT_REQUIRED');
@@ -2127,6 +2139,9 @@ test('试卷手写擦除使用合合、独立校验激励次数，选题仍用�
   assert.deepEqual(accepted(await request('prepare', third)), { state: 'ready', rewardUses: 3, remaining: 1 });
   assert.deepEqual(accepted(await upload('erase', third)), { imageBase64: 'data:image/png;base64,' + erased });
   assert.equal(calls.at(-1).url, textinEndpoint);
+  assert.deepEqual(accepted(await request('prepare', first, guest, null)), { state: 'ready', rewardUses: 3, remaining: 0 });
+  assert.deepEqual(accepted(await upload('erase', first, original, guest, null)), { imageBase64: 'data:image/png;base64,' + erased });
+  assert.equal(accepted(await upload('recognize', undefined, erasedImage, guest, null)).lines.length, 1);
 });
 
 test('试卷手写擦除已有广告提示的页面可抵扣新解锁的额度', async (t) => {
@@ -2216,17 +2231,24 @@ test('拍照解题次数跨机构持久化并按一次提交扣减，激励挑�
   }, token, org);
   const prepare = (number, ...args) => send('prepare', number, ...args);
   const reward = (number, ...args) => send('reward', number, ...args);
-  function solve(number) {
+  function solve(number, token = teacher, org = alpha.id) {
     const body = new FormData();
     body.set('categoryId', 'homework');
     if (number !== undefined) body.set('submissionId', submissionId(number));
     body.set('image', new Blob([png], { type: 'image/png' }), 'test.png');
-    return f.post('/api/v1/tools/photo-solving/solve', body, teacher, alpha.id);
+    return f.post('/api/v1/tools/photo-solving/solve', body, token, org);
   }
   const ready = (remaining, rewardUses = 3) => ({ state: 'ready', rewardUses, remaining });
   const needsAd = (rewardUses) => ({ state: 'ad_required', rewardUses, remaining: 0 });
 
   rejected(await prepare(1, guest), 403, 'NOT_BOUND');
+  assert.deepEqual((await Promise.all([prepare(1, guest, null), prepare(1, guest, null)])).map(accepted), [ready(1), ready(1)]);
+  assert.deepEqual(accepted(await solve(1, guest, null)), { answer: '解题完成' });
+  assert.deepEqual(accepted(await prepare(2, guest, null)), ready(0));
+  assert.deepEqual(accepted(await prepare(3, guest, null)), needsAd(3));
+  rejected(await solve(3, guest, null), 403, 'PHOTO_SOLVING_AD_REQUIRED');
+  assert.deepEqual((await Promise.all([reward(3, guest, null), reward(3, guest, null)])).map(accepted), [ready(2), ready(2)]);
+  assert.deepEqual(accepted(await solve(3, guest, null)), { answer: '解题完成' });
   rejected(await solve(), 409, 'PHOTO_SOLVING_PERMIT_REQUIRED');
   rejected(await reward(1), 409, 'PHOTO_SOLVING_PERMIT_REQUIRED');
   const duplicateFree = await Promise.all([prepare(1), prepare(1)]);
@@ -2321,7 +2343,7 @@ function previewFixturePdf() {
   return Buffer.from(pdf).toString('base64');
 }
 
-test('PDF 预览逐页渲染实际文件，限制在有权限的机构工具内', async (t) => {
+test('PDF 预览逐页渲染实际文件，并校验用户可见的工具', async (t) => {
   const f = await fixture(t, { withAdmin: true });
   const teacher = await f.owner();
   const guest = await f.login('pdf-preview-guest', { organizationId: alpha.id });
@@ -2334,7 +2356,9 @@ test('PDF 预览逐页渲染实际文件，限制在有权限的机构工具内'
   accepted(await f.adminRequest('PUT', '/tools/catalog', {
     revision: 0, categories: [{
       id: 'writing', name: '字帖', teacherVisible: true, parentVisible: true,
-      tools: ['zitie-hanzi', 'sd-make', 'pybz', 'kpyxhz'].map(key => ({ key, teacherVisible: true, parentVisible: false })),
+      tools: ['zitie-hanzi', 'sd-make', 'pybz', 'kpyxhz'].map(key => ({
+        key, teacherVisible: true, parentVisible: key === 'sd-make',
+      })),
     }],
   }, cookie));
   const input = { page: 1, toolKey: 'zitie-hanzi', categoryId: 'writing', pdfBase64: previewFixturePdf() };
@@ -2345,6 +2369,8 @@ test('PDF 预览逐页渲染实际文件，限制在有权限的机构工具内'
   rejected(await preview({}, null), 401, 'UNAUTHENTICATED');
   rejected(await preview({}, teacher, beta.id), 409, 'ORG_CHANGED');
   rejected(await preview({}, guest), 403, 'NOT_BOUND');
+  rejected(await preview({}, guest, null), 403, 'FORBIDDEN');
+  assert.equal(accepted(await preview({ toolKey: 'sd-make' }, guest, null)).pageCount, 2);
   rejected(await preview({ toolKey: 'sst-make' }), 403, 'FORBIDDEN');
   rejected(await preview({ pdfBase64: 'a' }), 400, 'INVALID_INPUT');
   rejected(await preview({ page: 0 }), 400, 'INVALID_INPUT');
@@ -2389,6 +2415,7 @@ test('平台工具图标跨机构使用，图片票据随可见性、图标引�
   const teacher = await f.owner();
   const otherTeacher = await f.owner(beta);
   const parent = await f.login('tool-icon-fixture-parent');
+  const guest = await f.login('tool-icon-fixture-guest');
   await f.joinOrganization(teacher, parent, alpha.id, 'parent');
 
   async function adminCookie(credentials) {
@@ -2451,11 +2478,14 @@ test('平台工具图标跨机构使用，图片票据随可见性、图标引�
   }
   const parentIcon = (await list(parent))[0].tools[0];
   const teacherIcon = (await list(teacher))[0].tools[0];
+  const guestIcon = (await f.good(guest, 'listTools')).categories[0].tools[0];
   assert.equal(parentIcon.iconId, id);
   assert.equal(parentIcon.icon, 'timer');
   assert.equal(teacherIcon.iconId, id);
   await expectImage(f, parentIcon.iconUrl, png, 'image/png');
   await expectImage(f, teacherIcon.iconUrl, png, 'image/png');
+  assert.equal(guestIcon.iconId, id);
+  await expectImage(f, guestIcon.iconUrl, png, 'image/png');
   const otherIcon = (await list(otherTeacher, beta))[0].tools[0];
   assert.equal(otherIcon.iconId, id);
   await expectImage(f, otherIcon.iconUrl, png, 'image/png');
@@ -2468,6 +2498,7 @@ test('平台工具图标跨机构使用，图片票据随可见性、图标引�
   accepted(await save(draft('', 2)));
   assert.equal((await list(parent))[0].tools[0].iconUrl, '');
   await expectMissingImage(f, parentIcon.iconUrl);
+  await expectMissingImage(f, guestIcon.iconUrl);
   accepted(await save(draft(id, 3)));
   const reenabledIcon = (await list(parent))[0].tools[0].iconUrl;
   await expectImage(f, reenabledIcon, png, 'image/png');
@@ -2483,6 +2514,7 @@ test('启蒙故事支持后台分页维护与小程序播放，草稿和已撤�
   const f = await fixture(t, { withAdmin: true });
   const teacher = await f.owner();
   const parent = await f.login('story-parent');
+  const guest = await f.login('story-public-guest');
   await f.joinOrganization(teacher, parent, alpha.id, 'parent');
   const login = await f.adminRequest('POST', '/session', f.adminLogin);
   const platform = login.response.headers.get('set-cookie').split(';', 1)[0];
@@ -2553,9 +2585,9 @@ test('启蒙故事支持后台分页维护与小程序播放，草稿和已撤�
   const staff = staffLogin.response.headers.get('set-cookie').split(';', 1)[0];
   rejected(await f.adminRequest('DELETE', '/stories/story-one', undefined, staff), 403, 'FORBIDDEN');
 
-  const mini = async (path = '', token = parent, query = '') => {
+  const mini = async (path = '', token = parent, query = '', organizationId = alpha.id) => {
     const response = await fetch(origin + '/api/v1/stories' + path + '?categoryId=voice-stories' + query, {
-      headers: { Authorization: 'Bearer ' + token, 'X-Organization-Id': alpha.id },
+      headers: { Authorization: 'Bearer ' + token, ...(organizationId && { 'X-Organization-Id': organizationId }) },
     });
     return { response, body: await response.json() };
   };
@@ -2564,6 +2596,10 @@ test('启蒙故事支持后台分页维护与小程序播放，草稿和已撤�
   assert.equal(Object.hasOwn(published.items[0], 'audioUrl'), false);
   assert.equal(Object.hasOwn(published.items[0], 'adEnabled'), false);
   await expectImage(f, published.items[0].coverUrl, png, 'image/png');
+  const guestList = accepted(await mini('', guest, '', null));
+  assert.deepEqual(guestList.items.map(item => item.title), ['河边的风筝']);
+  await expectImage(f, guestList.items[0].coverUrl, png, 'image/png');
+  rejected(await mini('/story-two', guest, '', null), 404, 'NOT_FOUND');
   rejected(await mini('/story-two'), 404, 'NOT_FOUND');
   const detail = accepted(await mini('/story-one', teacher)).story;
   assert.equal(detail.title, '河边的风筝');
@@ -2588,6 +2624,11 @@ test('启蒙故事支持后台分页维护与小程序播放，草稿和已撤�
   accepted(await admin('PATCH', '/stories/story-one', form({ adEnabled: true, adProbability: 60 })));
   const changed = accepted(await mini('/story-one', parent)).story;
   assert.deepEqual([changed.adEnabled, changed.adProbability, changed.teacherAdExempt], [true, 60, false]);
+  const guestStory = accepted(await mini('/story-one', guest, '', null)).story;
+  assert.deepEqual([guestStory.adEnabled, guestStory.adProbability], [true, 60]);
+  const guestAudio = await fetch(guestStory.audioUrl);
+  assert.equal(guestAudio.status, 200);
+  assert.deepEqual(Buffer.from(await guestAudio.arrayBuffer()), audio);
   storyCatalog.revision = 1;
   storyCatalog.categories[0].tools[0].teacherAdExempt = true;
   storyCatalog.categories[0].tools[1].parentVisible = false;
@@ -2609,6 +2650,7 @@ test('启蒙故事支持后台分页维护与小程序播放，草稿和已撤�
   assert.deepEqual([pageTwo.hasMore, pageTwo.items[0].title], [false, '山上的白云']);
   accepted(await admin('PATCH', '/stories/story-one', form({ published: false })));
   await expectMissingImage(f, detail.audioUrl);
+  await expectMissingImage(f, guestStory.audioUrl);
   accepted(await admin('DELETE', '/stories/story-one'));
   rejected(await mini('/story-one'), 404, 'NOT_FOUND');
   const last = accepted(await mini('/story-two')).story;

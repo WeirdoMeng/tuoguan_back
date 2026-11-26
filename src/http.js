@@ -12,6 +12,9 @@ const { requestsPage, pageItems } = require('./pagination');
 const { parsePdfPreviewInput, renderPdfPreview, PdfPreviewError, pdfPreviewRequestLimit } = require('./pdf-preview');
 const { maxPhotoSolvingImageBytes } = require('./photo-solving');
 const { handwritingEraseKey } = require('./tools');
+const { createToolAccess, checkToolOrganization, publicToolAudience } = require('./tool-access');
+const { createToolMembership } = require('./tool-membership');
+const { createMembershipNotification } = require('./tool-membership-notification');
 
 const invalidInvite = { code: 'INVITE_INVALID', message: '二维码无效或已失效，请重新获取。' };
 const authRequired = { code: 'UNAUTHENTICATED', message: '登录已失效，请重新打开小程序。' };
@@ -40,6 +43,7 @@ function reply(res, result) {
     FINANCE_FORBIDDEN: 403,
     MEAL_EXPENSES_FORBIDDEN: 403,
     NOT_BOUND: 403,
+    ORG_CHANGED: 409,
     NOT_FOUND: 404,
     INVITE_INVALID: 404,
     ALREADY_BOUND: 409,
@@ -48,6 +52,12 @@ function reply(res, result) {
     QR_AUTH_REQUIRED: 422,
     QR_GENERATION_FAILED: 502,
     WECHAT_UNAVAILABLE: 502,
+    PAYMENT_UNAVAILABLE: 503,
+    PAYMENT_UPSTREAM: 502,
+    PAYMENT_IN_PROGRESS: 409,
+    PAYMENT_LOGIN_EXPIRED: 400,
+    PAYMENT_ORDER_MISMATCH: 409,
+    PAYMENT_PRICE_CHANGED: 409,
     PHOTO_SOLVING_UNAVAILABLE: 503,
     PHOTO_SOLVING_CUT_DISABLED: 503,
     PHOTO_SOLVING_UPSTREAM: 502,
@@ -99,9 +109,14 @@ function limitAttempts({ limit, windowMs, now, identify }) {
   };
 }
 
-function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirectory, photoSolving, now = Date.now, onError = () => {} }) {
+function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirectory, photoSolving,
+  membershipConfig, readMembershipConfig, toolMembership, now = Date.now, onError = () => {} }) {
   const app = express();
   const parseJson = express.json({ limit: '40kb' });
+  const membership = toolMembership ?? createToolMembership({
+    store, wechat, config: membershipConfig, readConfig: readMembershipConfig, now, onError,
+  });
+  const toolAccess = createToolAccess({ store, mediaStorage, now });
   const parsePdfPreviewJson = express.json({ limit: pdfPreviewRequestLimit });
   const limitEnrollments = limitAttempts({ limit: 12, windowMs: 60000, now, identify: (req) => req.auth.openid });
   const limitPdfPreviews = limitAttempts({ limit: 60, windowMs: 60000, now, identify: (req) => req.auth.openid });
@@ -143,8 +158,13 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
     next();
   }
 
+  function checkToolHeader(req, _res, next) {
+    checkToolOrganization(req.auth.organizationId, req.get('x-organization-id'));
+    next();
+  }
+
   function guest() {
-    return { role: 'guest', student: null, students: [], organization: null };
+    return { role: 'guest', student: null, students: [], organization: null, toolsEnabled: true };
   }
 
   async function sessionDetails(session) {
@@ -192,6 +212,9 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
     }
     const { auth } = req;
     if (input.action === 'getSession') return reply(res, await sessionDetails(auth));
+    if (input.action === 'listTools' || input.action === 'getBannerSettings') {
+      return success(res, await toolAccess[input.action](auth, req.get('x-organization-id')));
+    }
     if (input.action === 'listOrganizations') {
       const memberships = await store.listOrganizationsFor(auth.openid);
       const items = memberships.map(({ id, name }) => ({ id, name }));
@@ -251,7 +274,40 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
   app.use('/api/v1/finance', requireAuth, assertOrganization, createMiniFinanceRouter({ store, mediaStorage, now }));
   app.use('/api/v1/meal-expenses', requireAuth, assertOrganization,
     createMealExpenseRouter({ store, mediaStorage, now, miniProgram: true }));
-  app.use('/api/v1/stories', createMiniStoryRouter({ store, mediaStorage, requireAuth, assertOrganization, businessFor }));
+  app.use('/api/v1/stories', createMiniStoryRouter({ store, mediaStorage, requireAuth, toolAccess }));
+
+  const membershipPath = '/api/v1/tools/membership';
+  const memberAttempts = (limit) => limitAttempts({ limit, windowMs: 60000, now, identify: (req) => req.auth.openid });
+  app.post(`${membershipPath}/status`, requireAuth, memberAttempts(90), async (req, res) =>
+    success(res, await membership.status(req.auth.openid)));
+  app.post(`${membershipPath}/reward-popup`, requireAuth, memberAttempts(90), async (req, res) =>
+    success(res, await membership.rewardPopup(req.auth.openid)));
+  app.post(`${membershipPath}/create-order`, requireAuth, memberAttempts(8), parseJson, async (req, res) =>
+    success(res, await membership.createOrder(req.auth.openid, req.body?.code, req.body?.expectedPriceFen)));
+  app.post(`${membershipPath}/confirm-order`, requireAuth, memberAttempts(30), parseJson, async (req, res) =>
+    success(res, await membership.confirmOrder(req.auth.openid, req.body?.outTradeNo)));
+
+  if (readMembershipConfig || membershipConfig?.notifyToken) {
+    const notificationForRequest = async () => createMembershipNotification(
+      readMembershipConfig ? await readMembershipConfig() : membershipConfig, now);
+    app.get(`${membershipPath}/notify`, async (req, res) => {
+      const notification = await notificationForRequest();
+      const challenge = notification.verifyUrl(req.query);
+      return challenge === null ? res.sendStatus(403) : res.type('text/plain').send(challenge);
+    });
+    app.post(`${membershipPath}/notify`, express.text({ type: '*/*', limit: '32kb' }), async (req, res) => {
+      const notification = await notificationForRequest();
+      const event = notification.readEvent(req.query, req.body);
+      if (!event) return res.sendStatus(403);
+      try {
+        const result = await membership.notify(event);
+        return result ? res.json(notification.reply(result)) : res.type('text/plain').send('success');
+      } catch (error) {
+        onError(error);
+        return res.json(notification.reply({ ErrCode: 1, ErrMsg: 'processing_failed' }));
+      }
+    });
+  }
 
   if (photoSolving) {
     function uploadImage(fields) {
@@ -271,25 +327,23 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
     function access(req, operation, toolKey, assertAvailable = photoSolving.assertAvailable) {
       const { categoryId, submissionId } = req.body ?? {};
       if (typeof categoryId !== 'string' || !organizationPattern.test(categoryId)) {
-        return { ok: false, error: invalidInput };
+        throw new BusinessError(invalidInput.code, invalidInput.message);
       }
-      return businessFor(req.organization).photoSolvingAccess({ operation, categoryId, submissionId, toolKey }, req.auth.openid,
-        assertAvailable);
+      return toolAccess.photoAccess(req.auth, req.get('x-organization-id'), { operation, categoryId, submissionId, toolKey }, assertAvailable);
     }
     for (const operation of ['prepare', 'reward']) {
-      app.post(`/api/v1/tools/photo-solving/${operation}`, requireAuth, assertOrganization, limitPhotoSolvingAccess,
-        parseJson, async (req, res) => reply(res, await access(req, operation)));
+      app.post(`/api/v1/tools/photo-solving/${operation}`, requireAuth, checkToolHeader, limitPhotoSolvingAccess,
+        parseJson, async (req, res) => success(res, await access(req, operation)));
     }
     for (const operation of ['cut', 'solve']) {
       const isSolve = operation === 'solve';
-      app.post(`/api/v1/tools/photo-solving/${operation}`, requireAuth, assertOrganization, limitPhotoSolving,
+      app.post(`/api/v1/tools/photo-solving/${operation}`, requireAuth, checkToolHeader, limitPhotoSolving,
         uploadImage(isSolve ? 3 : 1), async (req, res) => {
           const legacyMode = req.body?.mode;
           if (isSolve && legacyMode !== undefined && legacyMode !== 'fast') {
             return reject(res, 400, { code: 'INVALID_INPUT', message: '当前解题接口不支持此模式。' });
           }
-          const permitted = await access(req, operation);
-          if (!permitted.ok) return reply(res, permitted);
+          await access(req, operation);
           if (!req.file?.size) return reject(res, 400, { code: 'INVALID_UPLOAD', message: '请选择题目照片。' });
           return success(res, await photoSolving[operation](req.file.buffer));
         });
@@ -297,8 +351,8 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
     if (photoSolving.eraseHandwriting) {
       const allowErase = (req, operation) => access(req, operation, handwritingEraseKey, photoSolving.assertHandwritingEraseAvailable);
       for (const operation of ['prepare', 'reward']) {
-        app.post(`/api/v1/tools/handwriting-erase/${operation}`, requireAuth, assertOrganization, limitPhotoSolvingAccess,
-          parseJson, async (req, res) => reply(res, await allowErase(req, operation)));
+        app.post(`/api/v1/tools/handwriting-erase/${operation}`, requireAuth, checkToolHeader, limitPhotoSolvingAccess,
+          parseJson, async (req, res) => success(res, await allowErase(req, operation)));
       }
       const imageOperations = [
         ['erase', photoSolving.eraseHandwriting], ['cut', photoSolving.cutErasedPaper],
@@ -306,10 +360,9 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
       ];
       for (const [operation, run] of imageOperations) {
         if (!run) continue;
-        app.post(`/api/v1/tools/handwriting-erase/${operation}`, requireAuth, assertOrganization, limitPhotoSolving,
+        app.post(`/api/v1/tools/handwriting-erase/${operation}`, requireAuth, checkToolHeader, limitPhotoSolving,
           uploadImage(operation === 'erase' ? 2 : 1), async (req, res) => {
-            const permitted = await allowErase(req, operation === 'recognize' ? 'cut' : operation);
-            if (!permitted.ok) return reply(res, permitted);
+            await allowErase(req, operation === 'recognize' ? 'cut' : operation);
             if (!req.file?.size) return reject(res, 400, { code: 'INVALID_UPLOAD', message: '请选择试卷图片。' });
             return success(res, await run(req.file.buffer));
           });
@@ -317,14 +370,11 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
     }
   }
 
-  app.post('/api/v1/tools/pdf-preview', requireAuth, assertOrganization, limitPdfPreviews, parsePdfPreviewJson, async (req, res) => {
+  app.post('/api/v1/tools/pdf-preview', requireAuth, checkToolHeader, limitPdfPreviews, parsePdfPreviewJson, async (req, res) => {
     try {
       const { categoryId, toolKey, pdf, page } = parsePdfPreviewInput(req.body);
-      const tools = await businessFor(req.organization).execute({ action: 'listTools' }, req.auth.openid);
-      if (!tools.ok) return reply(res, tools);
-      const visible = tools.data.enabled && tools.data.categories.some(category =>
-        category.id === categoryId && category.tools.some(tool => tool.key === toolKey));
-      if (!visible) return reject(res, 403, { code: 'FORBIDDEN', message: '当前工具不可用。' });
+      const { tool } = await toolAccess.toolView(req.auth, req.get('x-organization-id'), categoryId, toolKey);
+      if (!tool) return reject(res, 403, { code: 'FORBIDDEN', message: '当前工具不可用。' });
       return success(res, await renderPdfPreview(pdf, page));
     } catch (error) {
       if (!(error instanceof PdfPreviewError)) throw error;
@@ -342,12 +392,18 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
   app.get('/api/v1/media/:ticket', async (req, res, next) => {
     const ticket = mediaStorage.parseTicket(req.params.ticket);
     if (!ticket) return reject(res, 404, { code: 'NOT_FOUND', message: '图片链接已失效。' });
-    const organization = await store.findOrganization(ticket.organizationId);
-    if (!organization) return reject(res, 404, { code: 'NOT_FOUND', message: '图片链接已失效。' });
-    const result = await businessFor(organization).openMedia(ticket.id, ticket.openid);
-    if (!result.ok) return reject(res, 404, { code: 'NOT_FOUND', message: '图片链接已失效。' });
-    res.type(result.data.mime);
-    return res.sendFile(result.data.absolutePath, { cacheControl: false, acceptRanges: false, lastModified: false }, (error) => {
+    let asset;
+    if (ticket.organizationId === publicToolAudience) {
+      asset = await toolAccess.readPublicIcon(ticket);
+    } else {
+      const organization = await store.findOrganization(ticket.organizationId);
+      if (!organization) return reject(res, 404, { code: 'NOT_FOUND', message: '图片链接已失效。' });
+      const result = await businessFor(organization).openMedia(ticket.id, ticket.openid);
+      if (!result.ok) return reject(res, 404, { code: 'NOT_FOUND', message: '图片链接已失效。' });
+      asset = result.data;
+    }
+    res.type(asset.mime);
+    return res.sendFile(asset.absolutePath, { cacheControl: false, acceptRanges: false, lastModified: false }, (error) => {
       if (error) next(error);
     });
   });

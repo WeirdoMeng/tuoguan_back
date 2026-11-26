@@ -12,6 +12,7 @@ const express = require('express');
 const { hashAdminPassword } = require('../src/admin-auth');
 const { createAdminRouter } = require('../src/admin-http');
 const { createPhotoSolvingSettings } = require('../src/photo-solving-settings');
+const { createToolMembershipSettings } = require('../src/tool-membership-settings');
 const { collections, newId, setDocument } = require('../src/business-database');
 const { openStore } = require('../src/store');
 
@@ -22,10 +23,18 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
   t.after(() => store.close());
   const platform = { username: 'fixture-admin', password: randomBytes(24).toString('base64url') };
   const institution = { username: 'fixture-institution', password: randomBytes(24).toString('base64url') };
+  const wxAppId = 'wx1234567890abcdef';
+  const initialPushSettings = {
+    notifyToken: 'FixtureToken',
+    encodingAesKey: Buffer.alloc(32).toString('base64').slice(0, -1),
+  };
+  const toolMembershipSettings = createToolMembershipSettings(photoSolvingDirectory, {
+    appId: wxAppId, productId: 'legacy-membership', ...initialPushSettings, paymentDisabled: true,
+  });
   const app = express();
   app.use('/admin-api', createAdminRouter({
     store, username: platform.username, passwordHash: await hashAdminPassword(platform.password),
-    secure: false, origins: [], photoSolvingSettings: createPhotoSolvingSettings(photoSolvingDirectory),
+    secure: false, origins: [], photoSolvingSettings: createPhotoSolvingSettings(photoSolvingDirectory), toolMembershipSettings,
   }));
   const server = app.listen(0, '127.0.0.1');
   t.after(() => new Promise((resolve) => server.close(resolve)));
@@ -46,7 +55,8 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
     assert.equal(response.status, status, method + ' ' + path);
     assert.equal(result.ok, status === 200);
     if (code) assert.equal(result.error.code, code);
-    return { data: result.data, cookie: response.headers.get('set-cookie')?.split(';')[0] };
+    return { data: result.data, cookie: response.headers.get('set-cookie')?.split(';')[0],
+      cacheControl: response.headers.get('cache-control') };
   }
 
   const { cookie: platformCookie, data: platformSession } = await request('POST', '/session', { body: platform });
@@ -72,6 +82,290 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
   const { cookie: institutionCookie, data: session } = await request('POST', '/session', { body: institution });
   assert.deepEqual(session, {
     username: institution.username, role: 'institution', organizationIds: ['alpha'], menuKeys: ['personnel'],
+  });
+  await t.test('会员订单仅向超级管理员开放，并按北京时间筛选、分页汇总', async () => {
+    const path = '/tool-membership/orders';
+    const auth = { cookie: platformCookie };
+    await request('GET', path, { status: 401, code: 'UNAUTHENTICATED' });
+    await request('GET', path, { cookie: institutionCookie, status: 403, code: 'FORBIDDEN' });
+    assert.deepEqual((await request('GET', path, auth)).data.items, []);
+    const orders = store.toolMembershipOrders;
+    const dayStart = Date.parse('2026-11-26T00:00:00+08:00');
+    const fixtures = [
+      { id: 'Tolder', openid: 'buyer-c', createdAt: dayStart - 1, state: 'closed' },
+      { id: 'Tfirst', openid: 'buyer-a', createdAt: dayStart, state: 'delivered', paidFen: 3990 },
+      { id: 'Tsecond', openid: 'buyer-a', createdAt: dayStart + 1, state: 'awaiting_ack', paidFen: 3990 },
+      { id: 'Tthird', openid: 'buyer-b', createdAt: dayStart + 86400000 - 1, state: 'refunded', paidFen: 3900, refundedFen: 750 },
+      { id: 'Tfourth', openid: 'buyer-d', createdAt: dayStart + 86400000, state: 'pending' },
+    ].map(order => ({ ...order, productId: 'member-fixture', priceFen: 3990, attach: 'internal-fixture-proof' }));
+    for (const order of fixtures) assert.equal(await orders.create(order), true);
+    for (const order of fixtures.filter(item => item.state !== 'pending')) {
+      await orders.settle(order, { state: order.state, paidFen: order.paidFen, refundedFen: order.refundedFen,
+        wxOrderId: `WX-${order.id}`, paidAt: order.paidFen ? order.createdAt + 1000 : null }, dayStart + 86401000);
+    }
+
+    const options = 'startDate=2026-11-26&endDate=2026-11-26&pageSize=1';
+    const { data, cacheControl } = await request('GET', `${path}?${options}`, auth);
+    assert.equal(cacheControl, 'private, no-store');
+    assert.deepEqual(data, {
+      items: [{ id: 'Tthird', openid: 'buyer-b', productId: 'member-fixture', priceFen: 3990, state: 'refunded',
+        wxOrderId: 'WX-Tthird', createdAt: fixtures[3].createdAt, paidAt: fixtures[3].createdAt + 1000,
+        paidFen: 3900, refundedFen: 750, students: [] }],
+      total: 3, page: 1, pageSize: 1,
+      summary: { orderCount: 3, paidOrderCount: 3, refundedOrderCount: 1, pendingOrderCount: 0,
+        activeMemberCount: 1, grossFen: 11880, refundFen: 750, netFen: 11130, unknownRefundCount: 0 },
+    });
+    const nextPage = (await request('GET', `${path}?${options}&page=2`, auth)).data;
+    assert.equal(nextPage.items[0].id, 'Tsecond');
+    assert.deepEqual(nextPage.summary, data.summary);
+    const overrun = (await request('GET', `${path}?${options}&page=4`, auth)).data;
+    assert.deepEqual(overrun.items, []);
+    assert.deepEqual(overrun.summary, data.summary);
+    assert.equal((await request('GET', `${path}?pageSize=101`, auth)).data.pageSize, 100);
+    assert.equal((await request('GET', `${path}?keyword=wx-tthird&state=refunded`, auth)).data.items[0].id, 'Tthird');
+    assert.equal((await request('GET', `${path}?keyword=buyer-a&state=delivered`, auth)).data.total, 1);
+    assert.equal((await request('GET', `${path}?keyword=member-fixture`, auth)).data.total, 5);
+    assert.equal((await request('GET', `${path}?keyword=%25`, auth)).data.total, 0);
+    for (const params of ['page=-1', 'state=paid', 'keyword=x&keyword=y']) {
+      await request('GET', `${path}?${params}`, { ...auth, status: 400, code: 'INVALID_INPUT' });
+    }
+    for (const params of ['startDate=2026-02-29', 'startDate=2026-11-27&endDate=2026-11-26']) {
+      await request('GET', `${path}?${params}`, { ...auth, status: 400, code: 'INVALID_DATE' });
+    }
+  });
+  await t.test('会员订单按下单家长显示当前跨机构的学生及其绑定资料', async (t) => {
+    const organizationIds = ['orders-alpha', 'orders-beta', 'orders-archived'];
+    for (const id of organizationIds) await store.createOrganization({ id, name: id });
+    t.after(async () => {
+      for (const id of organizationIds) await store.archiveOrganization(id);
+    });
+    const [alpha, beta, archived] = organizationIds.map(id => store.scope(id));
+    const buyer = 'buyer-bound';
+    const otherBuyer = 'buyer-another-guardian';
+    const fixtures = [buyer, buyer, 'buyer-teacher', 'buyer-disabled', 'buyer-enrollment-only', 'buyer-unbound', otherBuyer];
+    for (const [index, openid] of fixtures.entries()) {
+      await store.toolMembershipOrders.create({ id: 'Tstudents' + index, openid, productId: 'student-fixture',
+        priceFen: 3990, attach: 'fixture-attach', createdAt: index + 1 });
+    }
+    async function student(db, id, name, fields) {
+      await setDocument(db, collections.students, id, { name, active: true, contact1: 'private-fixture-field', ...fields });
+    }
+    async function link(db, parentOpenid, studentId, id, fields = {}) {
+      await setDocument(db, collections.parentLinks, id, { parentOpenid, studentId, active: true, ...fields });
+    }
+    for (const db of [alpha, beta, archived]) {
+      await setDocument(db, collections.accounts, buyer, { role: 'parent' });
+      await student(db, 'shared-id', db === alpha ? 'Amy' : db === beta ? 'Chloe' : 'Archived organization child');
+      await link(db, buyer, 'shared-id', 'shared-link');
+    }
+    await setDocument(alpha, collections.accounts, buyer, { role: 'parent', parentProfile: {
+      guardianName: '档案家长', relationship: '档案关系', guardian: '档案称呼', contact1: '13100000001', contact2: '13100000002',
+    } });
+    const latest = { guardianName: '当前家长', relationship: '妈妈', contact1: '13100000101', contact2: '' };
+    await link(alpha, buyer, 'shared-id', 'shared-link', { guardianName: '早期姓名', createdAt: 1, updatedAt: 5 });
+    await link(alpha, buyer, 'shared-id', 'duplicate-link-z', { guardianName: '旧创建时间姓名', createdAt: 1, updatedAt: 10 });
+    await link(alpha, buyer, 'shared-id', 'duplicate-link-a', { guardianName: '旧编号姓名', createdAt: 2, updatedAt: 10 });
+    await link(alpha, buyer, 'shared-id', 'duplicate-link-b', { ...latest, createdAt: 2, updatedAt: 10 });
+    await link(beta, buyer, 'shared-id', 'shared-link', { guardian: '旧版称呼', contact1: '13100000201' });
+    const alternate = { guardianName: '另一家长', relationship: '爸爸', contact1: '13100000301', contact2: '' };
+    await setDocument(alpha, collections.accounts, otherBuyer, { role: 'parent' });
+    await link(alpha, otherBuyer, 'shared-id', 'other-buyer-link', { ...alternate, createdAt: 20, updatedAt: 25 });
+    await student(alpha, 'sibling-id', 'Ben');
+    await link(alpha, buyer, 'sibling-id', 'sibling-link', { relationship: '姨妈' });
+    await student(alpha, 'inactive-id', 'Inactive child', { active: false });
+    await link(alpha, buyer, 'inactive-id', 'inactive-student-link');
+    await student(alpha, 'archived-id', 'Archived child', { archivedAt: 1 });
+    await link(alpha, buyer, 'archived-id', 'archived-student-link');
+    await student(alpha, 'inactive-link-id', 'Inactive link child');
+    await link(alpha, buyer, 'inactive-link-id', 'inactive-link', { active: false });
+    await student(beta, 'wrong-org-id', 'Child in a different organization');
+    await link(alpha, buyer, 'wrong-org-id', 'wrong-org-link');
+    await setDocument(alpha, collections.accounts, 'buyer-teacher', { role: 'teacher', active: true });
+    await setDocument(alpha, collections.accounts, 'buyer-disabled', { role: 'parent', active: false });
+    await setDocument(beta, collections.accounts, 'buyer-disabled', { role: 'parent', archivedAt: 1 });
+    await link(alpha, 'buyer-teacher', 'shared-id', 'teacher-link');
+    await link(alpha, 'buyer-disabled', 'shared-id', 'disabled-account-link');
+    await link(beta, 'buyer-disabled', 'shared-id', 'archived-account-link');
+    await setDocument(alpha, collections.enrollmentRequests, 'fixture-pending', {
+      type: 'parent', openid: 'buyer-enrollment-only', status: 'pending', studentId: 'shared-id',
+    });
+    await store.archiveOrganization('orders-archived');
+
+    const path = '/tool-membership/orders?keyword=student-fixture';
+    const auth = { cookie: platformCookie };
+    await request('GET', path, { cookie: institutionCookie, status: 403, code: 'FORBIDDEN' });
+    const data = (await request('GET', path, auth)).data;
+    assert.equal(data.total, fixtures.length);
+    assert.equal(data.summary.orderCount, fixtures.length);
+    const amy = { id: 'shared-id', name: 'Amy', organizationId: 'orders-alpha', organizationName: 'orders-alpha',
+      parent: { ...latest, guardian: '' } };
+    const ben = { id: 'sibling-id', name: 'Ben', organizationId: 'orders-alpha', organizationName: 'orders-alpha',
+      parent: { guardianName: '档案家长', relationship: '姨妈', guardian: '', contact1: '13100000001', contact2: '13100000002' } };
+    const chloe = { id: 'shared-id', name: 'Chloe', organizationId: 'orders-beta', organizationName: 'orders-beta',
+      parent: { guardianName: '', relationship: '', guardian: '旧版称呼', contact1: '13100000201', contact2: '' } };
+    const alternateAmy = { ...amy, parent: { ...alternate, guardian: '' } };
+    assert.deepEqual(data.items.map(order => order.students), [[alternateAmy], [], [], [], [], [amy, ben, chloe], [amy, ben, chloe]]);
+
+    await link(alpha, buyer, 'sibling-id', 'sibling-link', { active: false });
+    await link(alpha, buyer, 'shared-id', 'duplicate-link-b', { ...latest, relationship: '', createdAt: 2, updatedAt: 20 });
+    await student(beta, 'shared-id', 'Chloe updated');
+    const refreshed = (await request('GET', path + '&page=7&pageSize=1', auth)).data;
+    assert.equal(refreshed.items[0].id, 'Tstudents0');
+    assert.deepEqual(refreshed.items[0].students, [
+      { ...amy, parent: { ...amy.parent, relationship: '' } }, { ...chloe, name: 'Chloe updated' },
+    ]);
+    assert.deepEqual(refreshed.summary, data.summary);
+  });
+  await t.test('超级管理员按机构筛选家长、发放和取消会员资格，付费订单独立', async (t) => {
+    const path = '/tool-membership/grants';
+    const auth = { cookie: platformCookie };
+    const [organizationId, secondOrg] = ['grants-alpha', 'grants-beta'];
+    for (const id of [organizationId, secondOrg]) await store.createOrganization({ id, name: id });
+    t.after(() => store.archiveOrganization(secondOrg));
+    const parentId = 'grant-fixture-parent';
+    const paidParent = 'grant-fixture-paid-parent';
+    const studentId = newId();
+    const parent = { guardianName: '张家长', contact1: '13100000801', contact2: '13100000802' };
+    async function bind(org, openid, childId, name, fields = {}) {
+      const db = store.scope(org);
+      await setDocument(db, collections.accounts, openid, { role: 'parent', ...fields });
+      await setDocument(db, collections.students, childId, { name, active: true });
+      await setDocument(db, collections.parentLinks, newId(), {
+        parentOpenid: openid, studentId: childId, active: true, ...parent, updatedAt: name === '测试明明' ? 2 : 1,
+      });
+    }
+    await bind(organizationId, parentId, studentId, '测试明明');
+    await bind(organizationId, parentId, newId(), '测试飞飞');
+    await bind(secondOrg, parentId, studentId, '另一机构学生');
+    await bind(organizationId, paidParent, newId(), '付费学生');
+    await bind(organizationId, 'grant-fixture-disabled-parent', newId(), '无效家长的学生', { active: false });
+    const mutation = { ...auth, body: { organizationId, parentId } };
+    const parentsQuery = path + '/parents?' + new URLSearchParams({ organizationId, pageSize: '1' });
+    for (const [method, route] of [['GET', path], ['GET', parentsQuery], ['POST', path], ['DELETE', path + '/' + newId()]]) {
+      await request(method, route, { status: 401, code: 'UNAUTHENTICATED' });
+      await request(method, route, { cookie: institutionCookie, status: 403, code: 'FORBIDDEN' });
+    }
+    await request('GET', path + '/parents', { ...auth, status: 400, code: 'INVALID_INPUT' });
+    await request('GET', path + '?page=0', { ...auth, status: 400, code: 'INVALID_INPUT' });
+    await request('POST', path, {
+      ...auth, body: { organizationId: secondOrg, parentId: paidParent }, status: 404, code: 'NOT_FOUND',
+    });
+    const firstPage = (await request('GET', parentsQuery, auth)).data;
+    const secondPage = (await request('GET', parentsQuery + '&page=2', auth)).data;
+    assert.equal(firstPage.total, 2);
+    assert.equal(firstPage.hasMore, true);
+    assert.equal(secondPage.hasMore, false);
+    assert.deepEqual(new Set([firstPage.items[0].id, secondPage.items[0].id]), new Set([parentId, paidParent]));
+    const candidate = {
+      id: parentId, ...parent, studentNames: ['测试明明', '测试飞飞'], grantActive: false,
+    };
+    for (const [keyword, expected] of [['13100000802', 2], ['张家长', 2], ['飞飞', 1], ['另一机构学生', 0], ['无效家长', 0]]) {
+      const query = new URLSearchParams({ organizationId, keyword });
+      const { data } = await request('GET', path + '/parents?' + query, auth);
+      assert.equal(data.total, expected, keyword);
+      if (expected) assert.deepEqual(data.items.find(item => item.id === parentId), candidate);
+    }
+    const [first, duplicate] = await Promise.all([request('POST', path, mutation), request('POST', path, mutation)]);
+    const issued = first.data;
+    assert.deepEqual(duplicate.data, issued);
+    const betweenOrgs = { ...auth, body: { organizationId: secondOrg, parentId } };
+    assert.deepEqual((await request('POST', path, betweenOrgs)).data, issued);
+    assert.deepEqual(issued, {
+      id: issued.id, organizationId, organizationName: organizationId, ...parent,
+      studentNames: candidate.studentNames, grantedAt: issued.grantedAt,
+    });
+    assert.equal(Number.isSafeInteger(issued.grantedAt), true);
+    assert.equal(await store.hasToolMembership(parentId), true);
+    const otherParents = (await request('GET', path + '/parents?organizationId=' + secondOrg, auth)).data;
+    assert.equal(otherParents.items[0].grantActive, true);
+
+    const order = { id: 'TgrantPaidFixture', openid: paidParent, productId: 'grant-paid-fixture',
+      priceFen: 3990, attach: 'fixture-proof', createdAt: 1 };
+    const orders = store.toolMembershipOrders;
+    assert.equal(await orders.create(order), true);
+    await orders.settle(order, { state: 'delivered', wxOrderId: 'WX-TgrantPaidFixture', paidFen: 3990, paidAt: 2 }, 2);
+    const before = await orders.report({});
+    const paidGrant = (await request('POST', path, { ...auth, body: { organizationId, parentId: paidParent } })).data;
+    const grantList = (await request('GET', path + '?pageSize=1', auth)).data;
+    assert.equal(grantList.total, 2);
+    assert.equal(grantList.hasMore, true);
+    const issuedQuery = new URLSearchParams({ organizationId, keyword: '飞飞' });
+    assert.deepEqual((await request('GET', path + '?' + issuedQuery, auth)).data.items, [issued]);
+    assert.deepEqual((await request('GET', path + '?organizationId=' + secondOrg, auth)).data.items, []);
+
+    assert.deepEqual((await request('DELETE', path + '/' + paidGrant.id, auth)).data, { id: paidGrant.id });
+    assert.equal(await store.hasToolMembership(paidParent), true);
+    assert.deepEqual(await orders.report({}), before);
+    await store.archiveOrganization(organizationId);
+    assert.deepEqual((await request('GET', path, auth)).data.items, [issued]);
+    assert.deepEqual((await request('DELETE', path + '/' + issued.id, auth)).data, { id: issued.id });
+    assert.equal(await store.hasToolMembership(parentId), false);
+    assert.deepEqual((await request('GET', path, auth)).data.items, []);
+    const reissued = (await request('POST', path, betweenOrgs)).data;
+    assert.notEqual(reissued.id, issued.id);
+    assert.deepEqual((await request('DELETE', path + '/' + issued.id, auth)).data, { id: issued.id });
+    assert.equal(await store.hasToolMembership(parentId), true);
+    assert.deepEqual((await request('GET', path, auth)).data.items, [reissued]);
+    await request('DELETE', path + '/' + newId(), { ...auth, status: 404, code: 'NOT_FOUND' });
+  });
+  await t.test('虚拟支付密钥仅在超级管理员的无缓存配置响应中显示', async () => {
+    const path = '/tool-membership/settings';
+    const input = {
+      appId: wxAppId, offerId: '1000123456', appKey: randomBytes(32).toString('base64url'),
+      productId: 'tool_lifetime', priceFen: 2581,
+    };
+    const notifyToken = 'FixtureUpdatedNotify';
+    const encodingAesKey = Buffer.alloc(32, 7).toString('base64').slice(0, -1);
+    const pushSettings = { notifyToken, encodingAesKey };
+    const cookie = platformCookie;
+    assert.equal((await request('GET', path, { status: 401, code: 'UNAUTHENTICATED' })).data, undefined);
+    assert.equal((await request('PUT', path, { body: input, status: 401, code: 'UNAUTHENTICATED' })).data, undefined);
+    assert.equal((await request('GET', path, { cookie: institutionCookie, status: 403, code: 'FORBIDDEN' })).data, undefined);
+    assert.equal((await request('PUT', path, { cookie: institutionCookie, body: input, status: 403, code: 'FORBIDDEN' })).data, undefined);
+    assert.deepEqual((await request('GET', path, { cookie })).data, {
+      appId: wxAppId, offerId: '', appKey: '', productId: 'legacy-membership', priceFen: 3990,
+      ...initialPushSettings,
+      hasAppKey: false, hasNotifyToken: true, hasEncodingAesKey: true, paymentAvailable: false,
+      rewardPopupEnabled: false, rewardPopupDailyLimit: 1,
+    });
+    await request('PUT', path, { cookie, body: { ...input, appId: 'wxabcdef1234567890' }, status: 400, code: 'INVALID_INPUT' });
+    await request('PUT', path, { cookie, body: { ...input, productId: 'invalid product' }, status: 400, code: 'INVALID_INPUT' });
+    for (const priceFen of [0, 25.81, '2581', Number.MAX_SAFE_INTEGER + 1]) {
+      await request('PUT', path, { cookie, body: { ...input, priceFen }, status: 400, code: 'INVALID_INPUT' });
+    }
+    await request('PUT', path, { cookie, body: { ...input, rewardPopupEnabled: 'true' }, status: 400, code: 'INVALID_INPUT' });
+    for (const rewardPopupDailyLimit of [-1, 1.5, '2', Number.MAX_SAFE_INTEGER + 1]) {
+      await request('PUT', path, { cookie, body: { ...input, rewardPopupDailyLimit }, status: 400, code: 'INVALID_INPUT' });
+    }
+    await request('PUT', path, { cookie, body: { ...input, notifyToken: 'invalid-token' }, status: 400, code: 'INVALID_INPUT' });
+    await request('PUT', path, { cookie, body: { ...input, encodingAesKey: 'invalid' }, status: 400, code: 'INVALID_INPUT' });
+    const rewardPopup = { rewardPopupEnabled: true, rewardPopupDailyLimit: 3 };
+    const { data: saved, cacheControl } = await request('PUT', path, { cookie, body: { ...input, ...pushSettings, ...rewardPopup } });
+    assert.equal(cacheControl, 'private, no-store');
+    assert.deepEqual(saved, {
+      ...input, ...pushSettings, ...rewardPopup, hasAppKey: true, hasNotifyToken: true, hasEncodingAesKey: true, paymentAvailable: false,
+    });
+    const loaded = await request('GET', path, { cookie });
+    assert.equal(loaded.cacheControl, 'private, no-store');
+    assert.deepEqual(loaded.data, saved);
+    assert.equal((await request('GET', path, { status: 401, code: 'UNAUTHENTICATED' })).data, undefined);
+    assert.equal((await request('GET', path, { cookie: institutionCookie, status: 403, code: 'FORBIDDEN' })).data, undefined);
+    const unchanged = { appId: wxAppId, offerId: input.offerId, appKey: '' };
+    assert.deepEqual((await request('PUT', path, { cookie, body: unchanged })).data, saved);
+    assert.deepEqual((await request('PUT', path, { cookie, body: { ...unchanged, notifyToken: '', encodingAesKey: ' ' } })).data, saved);
+    await request('PUT', path, { cookie, body: { ...input, offerId: 'new-offer', appKey: '' }, status: 400, code: 'INVALID_INPUT' });
+    const persisted = await toolMembershipSettings.read();
+    assert.equal(persisted.appKey, input.appKey);
+    assert.equal(persisted.notifyToken, notifyToken);
+    assert.equal(persisted.encodingAesKey, encodingAesKey);
+    const encrypted = await readFile(join(photoSolvingDirectory, 'tool-membership', 'settings.enc'));
+    for (const secret of [input.appKey, notifyToken, encodingAesKey]) assert.equal(encrypted.includes(secret), false);
+    assert.deepEqual((await request('PUT', path, { cookie, body: { appId: wxAppId, offerId: input.offerId, productId: '' } })).data,
+      { ...saved, productId: '' });
+    const disabled = { rewardPopupEnabled: false, rewardPopupDailyLimit: 0 };
+    const updated = await request('PUT', path, { cookie, body: { ...unchanged, ...disabled } });
+    assert.deepEqual(updated.data, { ...saved, productId: '', ...disabled });
+    assert.deepEqual((await request('PUT', path, { cookie, body: unchanged })).data, updated.data);
   });
   await t.test('解题服务凭据仅超级管理员可查看和修改', async () => {
     const path = '/tools/photo-solving';

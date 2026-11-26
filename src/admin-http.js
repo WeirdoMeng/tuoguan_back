@@ -22,7 +22,7 @@ const statuses = {
   QR_AUTH_REQUIRED: 409, QR_GENERATION_FAILED: 502, WECHAT_UNAVAILABLE: 502, QR_NOT_CONFIGURED: 503, MENU_CHANGED: 409,
   IMAGE_TOO_LARGE: 413, UNAUTHENTICATED: 401, RATE_LIMITED: 429,
   STORY_MEDIA_TOO_LARGE: 413,
-  PHOTO_SOLVING_STORAGE: 500,
+  PHOTO_SOLVING_STORAGE: 500, TOOL_MEMBERSHIP_STORAGE: 500,
 };
 
 function tokenFrom(req) {
@@ -39,7 +39,8 @@ function failure(res, status, code, message) {
 }
 
 function createAdminRouter({
-  store, username, passwordHash, secure, origins, qrCode, qrMode = 'wechat', mediaStorage, photoSolvingSettings, now = Date.now,
+  store, username, passwordHash, secure, origins, qrCode, qrMode = 'wechat', mediaStorage, photoSolvingSettings,
+  toolMembershipSettings, now = Date.now,
 }) {
   const router = express.Router();
   const allowedOrigins = new Set(origins);
@@ -97,6 +98,23 @@ function createAdminRouter({
     router.get(photoSolvingPath, platformOnly, async (_req, res) => success(res, await photoSolvingSettings.describe()));
     router.put(photoSolvingPath, platformOnly, json, async (req, res) => success(res, await photoSolvingSettings.save(req.body)));
   }
+  if (toolMembershipSettings) {
+    const paymentSettingsPath = '/tool-membership/settings';
+    router.get(paymentSettingsPath, platformOnly, async (_req, res) => success(res, await toolMembershipSettings.describe()));
+    router.put(paymentSettingsPath, platformOnly, json, async (req, res) => success(res, await toolMembershipSettings.save(req.body)));
+  }
+  router.get('/tool-membership/orders', platformOnly, async (req, res) =>
+    success(res, await store.toolMembershipOrders.report(req.query)));
+  const membershipGrantsPath = '/tool-membership/grants';
+  router.use(membershipGrantsPath, platformOnly);
+  router.get(membershipGrantsPath + '/parents', async (req, res) =>
+    success(res, await store.toolMembershipGrants.parents(req.query)));
+  router.get(membershipGrantsPath, async (req, res) =>
+    success(res, await store.toolMembershipGrants.list(req.query)));
+  router.post(membershipGrantsPath, json, async (req, res) =>
+    success(res, await store.toolMembershipGrants.create(req.body, now())));
+  router.delete(membershipGrantsPath + '/:id', async (req, res) =>
+    success(res, await store.toolMembershipGrants.revoke(req.params.id, now())));
   router.use(catalogPath, platformOnly);
   router.get(catalogPath, async (_req, res) => success(res, await tools.getCatalog()));
   router.put(catalogPath, toolSettingsJson, async (req, res) => success(res, await tools.saveCatalog(req.body)));

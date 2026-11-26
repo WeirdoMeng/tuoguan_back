@@ -20,6 +20,12 @@ const defaultBanners = {
   tools: true, profile: false, work: false, mealPost: false,
   dailyPost: false, weeklyMenu: false, toolDetail: false,
 };
+const publicBannerPlacements = ['tools', 'profile', 'toolDetail'];
+const publicToolSettings = {
+  enabled: true,
+  adsEnabled: true,
+  banners: Object.fromEntries(Object.keys(defaultBanners).map(key => [key, publicBannerPlacements.includes(key)])),
+};
 const toolNames = new Map([
   ['focus-timer', '专注计时'],
   ['unit-converter', '单位换算'],
@@ -259,14 +265,14 @@ function visibleCategories({ categories }, role) {
   })).filter(category => category.tools.length > 0);
 }
 
-async function listVisibleTools(reader, role, signIcon) {
-  const { enabled, adsEnabled } = await readToolSettings(reader);
+async function listVisibleTools(reader, role, signIcon, lifetimeMember = false, settings) {
+  const { enabled, adsEnabled } = settings || await readToolSettings(reader);
   if (!enabled) return { enabled, categories: [] };
   const categories = visibleCategories(await readToolCatalog(reader), role).map(({ id, name, tools }) => ({
     id, name,
     tools: tools.map(({ key, name, icon, iconId, adEnabled, adProbability, teacherAdExempt, rmbPractice, photoSolvingAd, handwritingEraseAd }) => ({
       key, name, icon, iconId, iconUrl: iconId ? signIcon(iconId) : '',
-      adEnabled: adsEnabled && adEnabled, adProbability, teacherAdExempt,
+      adEnabled: !lifetimeMember && adsEnabled && adEnabled, adProbability, teacherAdExempt,
       ...(rmbPractice && { rmbPractice }),
       ...(photoSolvingAd && { photoSolvingAd }),
       ...(handwritingEraseAd && { handwritingEraseAd }),
@@ -343,4 +349,5 @@ function createAdminTools(store, { mediaStorage } = {}) {
 
 module.exports = {
   createAdminTools, readToolSettings, listVisibleTools, isToolIcon, canViewToolIcon, maxToolIconBytes, photoSolvingKey, handwritingEraseKey,
+  publicToolSettings,
 };

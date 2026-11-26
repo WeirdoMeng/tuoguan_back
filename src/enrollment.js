@@ -116,8 +116,13 @@ function invalidCode() {
   fail('INVITE_INVALID', '这个机构二维码暂时不可用，请联系机构获取新码。');
 }
 
-function activeAccountAllowed(account, expected) {
+function isArchivedParent(account) {
+  return account?.role === 'parent' && account.active === false && account.archivedAt != null;
+}
+
+function activeAccountAllowed(account, expected, { allowArchivedParent = false } = {}) {
   if (account && account.role !== expected) fail('ALREADY_BOUND', '当前微信在本机构已使用其他身份。');
+  if (allowArchivedParent && isArchivedParent(account)) return;
   if (account?.active === false || account?.archivedAt || (account?.role === 'teacher' && !isActiveTeacher(account))) {
     fail('FORBIDDEN', '当前账号已停用，请联系机构。');
   }
@@ -143,7 +148,7 @@ function createEnrollment({ db, organization, qrCode, now = Date.now }) {
 
   async function inspect(openid, input) {
     const type = await resolveType(db, openid, input);
-    activeAccountAllowed(await getDocument(db, collections.accounts, openid), type);
+    activeAccountAllowed(await getDocument(db, collections.accounts, openid), type, { allowArchivedParent: Boolean(input.token) });
     return { type, organization: publicOrganization };
   }
 
@@ -177,9 +182,11 @@ function createEnrollment({ db, organization, qrCode, now = Date.now }) {
 
   async function activateParent(tx, request, student) {
     const account = await getDocument(tx, collections.accounts, request.openid);
-    activeAccountAllowed(account, 'parent');
+    activeAccountAllowed(account, 'parent', { allowArchivedParent: request.status === 'pending' });
     if (!account) {
       await setDocument(tx, collections.accounts, request.openid, { role: 'parent', active: true, createdAt: now() });
+    } else if (isArchivedParent(account)) {
+      await updateDocument(tx, collections.accounts, request.openid, { active: true, archivedAt: null, updatedAt: now() });
     }
     const key = parentLinkId(request.openid, student._id);
     const previous = await getDocument(tx, collections.parentLinks, key);
@@ -216,7 +223,7 @@ function createEnrollment({ db, organization, qrCode, now = Date.now }) {
     return db.runTransaction(async (tx) => {
       const type = await resolveType(tx, openid, input);
       const account = await getDocument(tx, collections.accounts, openid);
-      activeAccountAllowed(account, type);
+      activeAccountAllowed(account, type, { allowArchivedParent: Boolean(input.token) });
       const time = now();
       if (type === 'teacher') {
         const teacher = teacherFields(input.teacher);
@@ -463,7 +470,7 @@ function createEnrollment({ db, organization, qrCode, now = Date.now }) {
         return adminRequest(result);
       }
       const account = await getDocument(tx, collections.accounts, request.openid);
-      activeAccountAllowed(account, request.type);
+      activeAccountAllowed(account, request.type, { allowArchivedParent: request.status === 'pending' });
       if (request.type === 'teacher') {
         if (decision !== 'approve') fail('INVALID_INPUT', '教师申请仅支持启用或拒绝。');
         return activateTeacher(tx, request, account, input.teacherId);

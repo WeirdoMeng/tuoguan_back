@@ -7,8 +7,10 @@ const { dirname } = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { defaultAdminMenuKeys } = require('./admin-menus');
 const { recordId } = require('./business-database');
+const { contacts } = require('./enrollment');
 const { storyToolKey, idiomStoryToolKey } = require('./story-library');
 const { fail } = require('./validation');
+const { membershipOrderSchema, migrateMembershipOrderAmounts, membershipOrders, membershipGrants } = require('./tool-membership-store');
 
 const sessionLifetime = 7 * 24 * 60 * 60 * 1000;
 const organizationsFields = 'organization.id, organization.name, organization.owner_openid AS ownerOpenid';
@@ -28,7 +30,7 @@ const photoToolUsageSchema = (name) => `
   CREATE TABLE IF NOT EXISTS ${name}_submissions (
     openid TEXT NOT NULL,
     submission_id TEXT NOT NULL,
-    organization_id TEXT NOT NULL REFERENCES organizations(id),
+    organization_id TEXT REFERENCES organizations(id),
     category_id TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('ready', 'ad_required', 'exempt')),
     reward_uses INTEGER NOT NULL CHECK (reward_uses BETWEEN 1 AND 50),
@@ -97,6 +99,7 @@ const collections = new Map([
 ]);
 
 const schema = `
+  ${membershipOrderSchema}
   CREATE TABLE IF NOT EXISTS admin_accounts (
     username TEXT PRIMARY KEY NOT NULL,
     password_hash TEXT NOT NULL,
@@ -219,28 +222,48 @@ const schema = `
   CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY NOT NULL) STRICT;
 `;
 
+const enabledMembershipAccount = "json_type(account.body, '$.active') IS NOT 'false'";
+const parentMembershipAccount = "json_extract(account.body, '$.role') = 'parent'";
+const activeParentLinkForAccount = `
+  link.organization_id = account.organization_id AND link.collection = 'mmw_parent_links'
+  AND json_extract(link.body, '$.parentOpenid') = account.id AND json_type(link.body, '$.active') = 'true'
+`;
+const activeStudentForLink = `
+  JOIN documents AS student ON student.organization_id = link.organization_id AND student.collection = 'mmw_students'
+    AND student.id = json_extract(link.body, '$.studentId') AND json_type(student.body, '$.active') = 'true'
+`;
+
 const membership = `
   FROM organizations AS organization
   JOIN documents AS account
     ON account.organization_id = organization.id AND account.collection = 'mmw_accounts' AND account.id = ?
-  WHERE organization.archived_at IS NULL AND json_type(account.body, '$.active') IS NOT 'false'
+  WHERE organization.archived_at IS NULL AND ${enabledMembershipAccount}
     AND (
       (json_extract(account.body, '$.role') = 'teacher'
         AND COALESCE(json_extract(account.body, '$.status'), 'active') = 'active'
         AND json_extract(account.body, '$.archivedAt') IS NULL)
       OR (
-        json_extract(account.body, '$.role') = 'parent'
+        ${parentMembershipAccount}
         AND EXISTS (
-          SELECT 1 FROM documents AS link JOIN documents AS student
-            ON student.organization_id = link.organization_id AND student.collection = 'mmw_students'
-            AND student.id = json_extract(link.body, '$.studentId')
-          WHERE link.organization_id = organization.id AND link.collection = 'mmw_parent_links'
-            AND json_extract(link.body, '$.parentOpenid') = account.id
-            AND json_type(link.body, '$.active') = 'true' AND json_type(student.body, '$.active') = 'true'
+          SELECT 1 FROM documents AS link ${activeStudentForLink}
+          WHERE ${activeParentLinkForAccount}
         )
       )
     )
 `;
+
+function membershipOrderStudent({ parentLink, parentProfile, ...student }) {
+  const link = JSON.parse(parentLink);
+  const profile = parentProfile ? JSON.parse(parentProfile) : {};
+  const parent = { guardianName: '', relationship: '', ...contacts({
+    ...link,
+    guardianName: link.guardianName ?? profile.guardianName,
+    contact1: link.contact1 ?? profile.contact1,
+    contact2: link.contact2 ?? profile.contact2,
+  }) };
+  return { ...student, parent: Object.fromEntries(Object.entries(parent)
+    .map(([key, value]) => [key, typeof value === 'string' ? value : ''])) };
+}
 
 function migrateOrganizationArchive(connection) {
   const hasArchiveColumn = () => connection.prepare('PRAGMA table_info(organizations)').all()
@@ -283,6 +306,31 @@ function migrateStoryFields(connection) {
   connection.exec('BEGIN IMMEDIATE');
   try {
     for (const name of missing()) connection.exec(`ALTER TABLE platform_stories ADD COLUMN ${columns[name]}`);
+    connection.exec('COMMIT');
+  } catch (error) {
+    connection.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function migratePublicToolSubmissions(connection) {
+  const tools = ['photo_solving', 'handwriting_erase'];
+  const requiresOrganization = (tool) => connection.prepare(`PRAGMA table_info(${tool}_submissions)`).all()
+    .some(column => column.name === 'organization_id' && column.notnull);
+  if (!tools.some(requiresOrganization)) return;
+  connection.exec('BEGIN IMMEDIATE');
+  try {
+    for (const tool of tools.filter(requiresOrganization)) {
+      const table = `${tool}_submissions`;
+      connection.exec(`
+        DROP INDEX IF EXISTS ${table}_expiry;
+        ALTER TABLE ${table} RENAME TO ${table}_previous;
+        ${photoToolUsageSchema(tool)}
+        INSERT INTO ${table} (openid, submission_id, organization_id, category_id, state, reward_uses, expires_at)
+        SELECT openid, submission_id, organization_id, category_id, state, reward_uses, expires_at FROM ${table}_previous;
+        DROP TABLE ${table}_previous;
+      `);
+    }
     connection.exec('COMMIT');
   } catch (error) {
     connection.exec('ROLLBACK');
@@ -600,9 +648,11 @@ function openStore({ filename, now = Date.now }) {
       throw new Error('未能启用 SQLite WAL 日志');
     }
     connection.exec(schema);
+    migratePublicToolSubmissions(connection);
     migrateOrganizationArchive(connection);
     migrateAdminMenuKeys(connection);
     migrateStoryFields(connection);
+    migrateMembershipOrderAmounts(connection);
     connection.exec('CREATE INDEX IF NOT EXISTS stories_by_tool ON platform_stories (tool_key, sort_order, id)');
     migrateMembership(connection, now);
     migratePlatformToolCatalog(connection);
@@ -663,6 +713,40 @@ function openStore({ filename, now = Date.now }) {
   const organizationFor = connection.prepare(
     `SELECT 1 ${membership} AND organization.id = ?`
   );
+  const parentLinkUpdatedAt = "CAST(COALESCE(json_extract(link.body, '$.updatedAt'), json_extract(link.body, '$.createdAt'), 0) AS INTEGER)";
+  const parentLinkCreatedAt = "CAST(json_extract(link.body, '$.createdAt') AS INTEGER)";
+  const prepareParentStudents = (source, filters, order) => connection.prepare(`
+    WITH bindings AS (
+      SELECT account.id AS openid, student.id,
+        CAST(COALESCE(json_extract(student.body, '$.name'), '') AS TEXT) AS name,
+        organization.id AS organizationId, organization.name AS organizationName, link.body AS parentLink,
+        CASE WHEN json_type(account.body, '$.parentProfile') = 'object'
+          THEN json_extract(account.body, '$.parentProfile') END AS parentProfile,
+        ${parentLinkUpdatedAt} AS linkUpdatedAt, ${parentLinkCreatedAt} AS linkCreatedAt, link.id AS linkId,
+        ROW_NUMBER() OVER (
+          PARTITION BY account.id, organization.id, student.id
+          ORDER BY ${parentLinkUpdatedAt} DESC, ${parentLinkCreatedAt} DESC, link.id DESC
+        ) AS rank
+      FROM ${source}
+      JOIN documents AS link ON ${activeParentLinkForAccount}
+      ${activeStudentForLink}
+      WHERE organization.archived_at IS NULL AND ${enabledMembershipAccount} AND ${parentMembershipAccount}
+        AND json_extract(account.body, '$.archivedAt') IS NULL AND json_extract(student.body, '$.archivedAt') IS NULL
+        ${filters}
+    )
+    SELECT openid, id, name, organizationId, organizationName, parentLink, parentProfile
+    FROM bindings WHERE rank = 1 ORDER BY ${order}
+  `);
+  const membershipAccounts = `JOIN documents AS account ON account.organization_id = organization.id
+    AND account.collection = 'mmw_accounts'`;
+  const readOrderStudents = prepareParentStudents(`
+    json_each(?) AS buyer CROSS JOIN organizations AS organization
+    ${membershipAccounts} AND account.id = buyer.value
+  `, '', 'organizationName, organizationId, name, id');
+  const readGrantParentStudents = prepareParentStudents(`
+    organizations AS organization ${membershipAccounts}
+  `, 'AND organization.id = ? AND (? IS NULL OR account.id = ?)',
+  'linkUpdatedAt DESC, linkCreatedAt DESC, linkId DESC, name, id');
   const inviteOrganization = connection.prepare(`
     SELECT ${organizationsFields}
     FROM documents AS invite JOIN organizations AS organization ON organization.id = invite.organization_id
@@ -727,7 +811,7 @@ function openStore({ filename, now = Date.now }) {
       INSERT INTO ${name}_submissions (openid, submission_id, organization_id, category_id, state, reward_uses, expires_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (openid, submission_id) DO UPDATE SET state = excluded.state, expires_at = excluded.expires_at
-      WHERE organization_id = excluded.organization_id AND category_id = excluded.category_id
+      WHERE organization_id IS excluded.organization_id AND category_id = excluded.category_id
     `);
     return (id, run) => ({
       read: (openid) => run(() => plain(readUsage.get(openid))),
@@ -811,6 +895,26 @@ function openStore({ filename, now = Date.now }) {
     writeDocument.run(id, name, key, JSON.stringify(body));
   }
 
+  const toolMembershipOrders = membershipOrders(connection, schedule, inTransaction,
+    openids => readOrderStudents.all(JSON.stringify(openids)).map(membershipOrderStudent));
+  const toolMembershipGrants = membershipGrants(connection, schedule, inTransaction, (id, parentId, keyword) => {
+    if (!readOrganization.get(id)) fail('NOT_FOUND', '机构不存在');
+    const parents = new Map();
+    const matched = new Set();
+    for (const row of readGrantParentStudents.all(id, parentId, parentId)) {
+      const { openid, organizationName, name, parent } = membershipOrderStudent(row);
+      const guardianName = parent.guardianName || parent.guardian;
+      const { contact1, contact2 } = parent;
+      if (!parents.has(openid)) parents.set(openid, {
+        id: openid, organizationName, guardianName, contact1, contact2, studentNames: [],
+      });
+      parents.get(openid).studentNames.push(name);
+      if ([guardianName, contact1, contact2, name].some(value => value.toLowerCase().includes(keyword))) matched.add(openid);
+    }
+    return [...parents.values()].filter(({ id }) => matched.has(id)).sort((a, b) =>
+      a.guardianName.localeCompare(b.guardianName, 'zh-CN') || a.id.localeCompare(b.id));
+  });
+
   function platformToolCatalog() {
     const { revision, categories } = readPlatformToolCatalog.get();
     return { revision, categories: JSON.parse(categories) };
@@ -868,6 +972,7 @@ function openStore({ filename, now = Date.now }) {
       command,
       getPlatformToolCatalog: () => run(platformToolCatalog),
       getPlatformToolIcon: (id) => run(() => plain(readPlatformToolIcon.get(id))),
+      hasToolMembership: (openid) => run(() => toolMembershipOrders.hasActive(openid)),
       photoSolvingUsage: photoSolvingUsage(id, run),
       handwritingEraseUsage: handwritingEraseUsage(id, run),
       collection(name) {
@@ -878,6 +983,24 @@ function openStore({ filename, now = Date.now }) {
         };
       },
     };
+  }
+
+  function runReaderTransaction(resolveId, operation) {
+    return schedule(() => inTransaction(async () => {
+      const id = resolveId();
+      const state = { active: true };
+      const run = async (statement) => {
+        if (!state.active || transactionContext.getStore() !== state) {
+          throw new Error('SQLite 事务对象已失效');
+        }
+        return statement();
+      };
+      try {
+        return await transactionContext.run(state, () => operation(reader(id, run), id));
+      } finally {
+        state.active = false;
+      }
+    }));
   }
 
   function scope(id) {
@@ -891,28 +1014,26 @@ function openStore({ filename, now = Date.now }) {
         return operation();
       })),
       runTransaction(operation, { activeOrganization = false } = {}) {
-        return schedule(() => inTransaction(async () => {
+        return runReaderTransaction(() => {
           if (activeOrganization && !readOrganization.get(id)) fail('NOT_FOUND', '机构不存在');
           requireActiveOrganization();
-          const state = { active: true };
-          const run = async (statement) => {
-            if (!state.active || transactionContext.getStore() !== state) {
-              throw new Error('SQLite 事务对象已失效');
-            }
-            return statement();
-          };
-          try {
-            return await transactionContext.run(state, () => operation(reader(id, run)));
-          } finally {
-            state.active = false;
-          }
-        }));
+          return id;
+        }, tx => operation(tx));
       },
     };
   }
 
   return {
     scope,
+    runToolTransaction(openid, requestedId, operation, useDefaultOrganization = true) {
+      return runReaderTransaction(() => {
+        if (requestedId && organizationFor.get(openid, requestedId)) return requestedId;
+        return useDefaultOrganization ? organizationsFor.get(openid)?.id ?? null : null;
+      }, operation);
+    },
+    toolMembershipOrders,
+    toolMembershipGrants,
+    hasToolMembership: (openid) => schedule(() => toolMembershipOrders.hasActive(openid)),
     getPlatformToolCatalog: () => schedule(platformToolCatalog),
     updatePlatformToolCatalog: ({ revision, categories }) => schedule(() => inTransaction(() => {
       if (platformToolCatalog().revision !== revision) fail('CONFLICT', '平台工具目录已更新，请刷新后重试');

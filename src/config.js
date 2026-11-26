@@ -1,7 +1,8 @@
 'use strict';
 
-const { existsSync } = require('node:fs');
+const { existsSync, readFileSync } = require('node:fs');
 const path = require('node:path');
+const { parseEnv } = require('node:util');
 
 const root = path.resolve(__dirname, '..');
 
@@ -9,6 +10,12 @@ function loadEnv() {
   const file = path.join(root, '.env');
   if (existsSync(file)) process.loadEnvFile(file);
   return process.env;
+}
+
+function readEnv() {
+  const file = path.join(root, '.env');
+  if (!existsSync(file)) return process.env;
+  return { ...parseEnv(readFileSync(file, 'utf8')), ...process.env };
 }
 
 function dataDirectory(env) {
@@ -22,6 +29,17 @@ function wechatCredentials(env) {
     throw new Error('请在服务器中配置当前小程序的 WX_APPID 与 WX_APP_SECRET。');
   }
   return { appId, appSecret };
+}
+
+function toolMembershipConfig(env, appId = env.WX_APPID || '') {
+  return {
+    appId,
+    offerId: env.WX_VIRTUAL_PAY_OFFER_ID?.trim(),
+    appKey: env.WX_VIRTUAL_PAY_APP_KEY?.trim(),
+    productId: env.WX_VIRTUAL_PAY_PRODUCT_ID?.trim(),
+    notifyToken: env.WX_VIRTUAL_PAY_NOTIFY_TOKEN?.trim(),
+    encodingAesKey: env.WX_VIRTUAL_PAY_ENCODING_AES_KEY?.trim(),
+  };
 }
 
 function configFrom(env) {
@@ -51,7 +69,8 @@ function configFrom(env) {
     publicOrigin: url.origin,
     ...credentials,
     ticketKey: Buffer.from(ticketKey, 'hex'),
+    toolMembership: toolMembershipConfig(env, credentials.appId),
   };
 }
 
-module.exports = { loadEnv, dataDirectory, configFrom, wechatCredentials };
+module.exports = { loadEnv, readEnv, dataDirectory, configFrom, wechatCredentials, toolMembershipConfig };

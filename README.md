@@ -12,7 +12,7 @@
 
 让手机和 Mac 连接同一 Wi-Fi，先在后端 `.env` 配置当前小程序的 `WX_APPID` 和 `WX_APP_SECRET`。在后端目录用 `npm run dev -- --lan <Mac 的私有 IPv4>` 启动服务，再在另一个终端运行 `npm run dev:link -- <同一个 IPv4>`。例如 WLAN 接口是 `en0` 时，可用 `ipconfig getifaddr en0` 查地址。每次重启 Wi-Fi 服务后重新运行 `dev:link`，更新开发者工具私有编译配置中的联调凭据。
 
-在工具栏的编译模式下拉选择「本地真机联调」，重新点击「真机调试」并用手机扫新码。该模式使用本地测试数据和真实微信身份，未绑定的微信号进入扫码登记页面。此模式只接受开发版的局域网连接，Wi-Fi 服务校验联调凭据，再通过微信换取当前账号身份。如果手机连不上，用其浏览器检查 `http://<Mac 的私有 IPv4>:3000/healthz`，核对同一 Wi-Fi 是否允许设备间访问。 [微信网络文档](https://developers.weixin.qq.com/miniprogram/dev/framework/ability/network.html)
+在工具栏的编译模式下拉选择「本地真机联调」，重新点击「真机调试」并用手机扫新码。该模式使用本地测试数据和真实微信身份，未绑定的微信号默认进入家长界面，可使用平台开放的实用工具，通过扫码绑定机构后使用托管功能。此模式只接受开发版的局域网连接，Wi-Fi 服务校验联调凭据，再通过微信换取当前账号身份。如果手机连不上，用其浏览器检查 `http://<Mac 的私有 IPv4>:3000/healthz`，核对同一 Wi-Fi 是否允许设备间访问。 [微信网络文档](https://developers.weixin.qq.com/miniprogram/dev/framework/ability/network.html)
 
 ## 网页管理后台
 
@@ -32,7 +32,7 @@
 2. 将 `.env.example` 复制为 `.env`。填写同一微信小程序的 `WX_APPID` 和 `WX_APP_SECRET`，把 `PUBLIC_ORIGIN` 改为面向小程序的实际 HTTPS 根域名。运行 `.env.example` 内的命令生成 `MEDIA_TICKET_KEY`。凭据只保存在服务器。
 3. 在宝塔的 Node 项目管理器或系统服务中使用项目目录作为工作目录，启动命令为 `npm start`。先用 `http://127.0.0.1:3000/healthz` 检查服务。提供商镜像未安装 Node 项目管理器时，也可使用可持续运行的系统服务运行同一命令。
 4. 在宝塔创建 HTTPS 站点，将访问转发到 `http://127.0.0.1:3000`。使用单个 Node 进程。代理允许至少 12 MiB 的请求体，并关闭对 `/api/v1/media/` URL 的访问日志和缓存。图片链接是临时访问凭证。站点的公开文件目录与 `DATA_DIR` 保持分离。
-5. 将各环境的 `PUBLIC_ORIGIN` 对应到小程序项目 `miniprogram/config.js` 的 `apiOrigins`。微信体验版 (`trial`) 对应测试环境，正式版 (`release`) 对应生产环境。将两个 HTTPS 域名都加入微信公众平台的 `request`、`uploadFile` 和 `downloadFile` 合法域名。 [微信网络文档](https://developers.weixin.qq.com/miniprogram/dev/framework/ability/network.html)
+5. 在小程序项目 `miniprogram/config.js` 将生产 `PUBLIC_ORIGIN` 用于体验版 (`trial`) 和正式版 (`release`)。将生产 HTTPS 域名加入微信公众平台的 `request`、`uploadFile` 和 `downloadFile` 合法域名。开发版沿用本机和同一 Wi-Fi 的联调配置。 [微信网络文档](https://developers.weixin.qq.com/miniprogram/dev/framework/ability/network.html)
 
 Nginx 反向代理时可选用下列配置片段。宝塔已生成同类 `location` 时，在现有规则上调整；Windows 使用 IIS 等代理时，配置同等的反向代理和请求体大小即可。
 
@@ -63,11 +63,30 @@ location / {
 }
 ```
 
+## 实用工具终身会员
+
+实用工具终身会员为一次性道具直购，后台默认显示 39.90 元。权益随同一个微信账号跨机构使用。服务端通过微信查询确认实付金额后发放权益，收到有效退款结果后收回该订单对应的权益。订单与权益记录随 `tuoguan.sqlite` 备份。
+
+1. 在微信公众平台「支付与交易 → 虚拟支付」开通个人主体虚拟支付，在「道具管理」创建会员道具，设置价格并发布。需要 iOS 支付时，完善小程序简称并在虚拟支付基本配置开通苹果 IAP。
+2. 在实际承接付款的环境 `.env` 填写该小程序的 `WX_APPID` 和 `WX_APP_SECRET`。用超级管理员登录网页版，进入「三方信息 → 微信小程序虚拟支付」，确认 AppID 与 `WX_APPID` 一致，填写 OfferID、现网 AppKey、会员价格和已发布的道具 ID。价格须与微信平台发布的道具价格一致。保存后，新订单和小程序 Banner 使用最新价格，历史订单按下单时的价格和道具核对。尚未保存网页对应配置时，兼容原 `WX_VIRTUAL_PAY_OFFER_ID`、`WX_VIRTUAL_PAY_APP_KEY` 和 `WX_VIRTUAL_PAY_PRODUCT_ID`。支付环境为现网 `env=0`，本机联调可预览价格，付款保持禁用。
+3. 将该环境的 HTTPS 地址加上 `/api/v1/tools/membership/notify` 作为消息推送地址，在微信后台选择安全模式与 JSON 格式。先在「三方信息 → 微信小程序虚拟支付」保存同一组消息推送 Token 和 EncodingAESKey，再在微信后台保存推送地址并启用道具发货推送。网页保存立即生效。网页未保存对应项时兼容原环境变量 `WX_VIRTUAL_PAY_NOTIFY_TOKEN` 和 `WX_VIRTUAL_PAY_ENCODING_AES_KEY`。
+4. 部署后用真机验证付款、回调发货、恢复会员状态和账单。在已登录设备复核机构切换、横幅、故事和工具入口的免广告权益。支付回调丢失时，服务端会定时查询待处理订单，也可以在小程序再次进入工具页时查询开通结果。
+
+网页保存的凭据加密保存在当前环境 `DATA_DIR/tool-membership/` 下，备份时保留该目录中的配置和密钥文件。超级管理员可在配置页面明文查看和编辑现网 AppKey、消息推送 Token 与 EncodingAESKey。消息推送凭据留空保留已保存的值，AppKey 在 AppID 和 OfferID 相同时可留空保留原值。
+
+超级管理员可配置激励视频关闭后的会员开通弹窗。开关默认关闭，开启后默认每天最多一次，填写 0 次即暂停展示。次数按北京时间和微信账号累计，多设备共用。终身会员无需展示开通弹窗，本机联调支持预览。
+
+超级管理员可在「会员订单」按下单日期、状态和订单标识查询实用工具会员订单。日期按北京时间，Web 以元显示金额，汇总覆盖筛选后的全部订单。实付时间和累计退款来自微信查单。早期已支付订单使用当时已核验的价格，早期退款单缺失的金额会标记为待核对。筛选结果中含有退款金额待核对的订单时，订单净额留空。 [微信虚拟支付查单](https://developers.weixin.qq.com/miniprogram/dev/server/API/VirtualPayment/api_query_order.html)
+
+订单列表按下单微信账号显示当前有效绑定的学生姓名、所属机构和下单家长的绑定资料。家长跨机构绑定或绑定多个学生时逐一列出，每个学生对应自己的家长关系。解绑或停用后会从历史订单的关联学生中同步移除。
+
+[微信个人主体虚拟支付](https://developers.weixin.qq.com/miniprogram/dev/platform-capabilities/business-capabilities/virtual-payment/person) · [消息推送](https://developers.weixin.qq.com/miniprogram/dev/framework/server-ability/message-push.html)
+
 ## 试卷手写擦除
 
 超级管理员在「实用工具 → 平台工具目录」配置 `handwriting-erase` 的可见范围、广告开关、触发概率及教师端免广告。广告次数独立保存在 `handwritingEraseAd`，`freeUses` 默认 3 次，`rewardUses` 默认 5 次。
 
-在「三方信息管理」填写已开通「自动擦除手写文字」的合合 TextIn App ID 与 Secret Code，再保存合合配置。托管后端直接调用 `https://api.textin.com/ai/service/v1/handwritten_erase`，将清图返回给小程序。
+在「三方信息」填写已开通「自动擦除手写文字」的合合 TextIn App ID 与 Secret Code，再保存合合配置。托管后端直接调用 `https://api.textin.com/ai/service/v1/handwritten_erase`，将清图返回给小程序。
 
 TextIn Secret Code 在服务端加密存储，平台超级管理员登录后可查看原值。App ID 不变时，Secret Code 留空保留当前密钥。更换 App ID 时同时填写新密钥，清空两项后保存可移除配置。
 
@@ -75,7 +94,7 @@ TextIn Secret Code 在服务端加密存储，平台超级管理员登录后可�
 
 TextIn 返回 `40102` 时，核对工作台提供的 App ID 与 Secret Code。返回 `40103` 时，检查服务出口 IP 白名单。返回 `40008` 时，检查账号是否开通自动擦除手写文字。 [TextIn 官方接口文档](https://www.textin.com/document/text_auto_removal)
 
-在托管测试和生产环境分别配置该环境自己的合合账号。先在微信体验版用一张合成样卷验收上传、擦除与选题，再在正式版检查生产配置和出图效果。
+先用开发版联调本机服务，再用微信体验版和合成样卷验收生产服务的上传、擦除与选题。
 
 ## 开通机构
 

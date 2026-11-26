@@ -8,11 +8,13 @@ const { isIPv4 } = require('node:net');
 const { networkInterfaces } = require('node:os');
 const { join } = require('node:path');
 const express = require('express');
-const { loadEnv, wechatCredentials } = require('../src/config');
+const { loadEnv, readEnv, toolMembershipConfig, wechatCredentials } = require('../src/config');
 const { createHttpApp } = require('../src/http');
 const { createPhotoSolving } = require('../src/photo-solving');
 const { createPhotoSolvingSettings } = require('../src/photo-solving-settings');
 const { createMediaStorage } = require('../src/media');
+const { createToolMembership } = require('../src/tool-membership');
+const { createToolMembershipSettings } = require('../src/tool-membership-settings');
 const { openStore } = require('../src/store');
 const { parentLinkId } = require('../src/enrollment');
 const { createWeChat, WeChatError } = require('../src/wechat');
@@ -112,7 +114,15 @@ async function main() {
   if (!lan) allowedHosts.add('localhost:' + port);
   const key = lan ? randomBytes(32).toString('base64url') : null;
   const keyBytes = lan ? Buffer.from(key, 'ascii') : null;
+  const paymentSettings = createToolMembershipSettings(directory, {
+    ...toolMembershipConfig(lan ? environment : readEnv()), paymentDisabled: true,
+  });
   const store = openStore({ filename: join(directory, 'tuoguan.sqlite') });
+  const wechat = {
+    exchangeCode,
+    async qrCode() { throw new WeChatError('QR_GENERATION_FAILED', offlineQrMessage); },
+  };
+  const toolMembership = createToolMembership({ store, wechat, readConfig: paymentSettings.read, onError: report });
   const issuedSessions = new Set();
   let server;
   let keyPath;
@@ -131,7 +141,7 @@ async function main() {
     return stopping;
   }
   try {
-    if (!lan) await seed(store);
+    if (!lan && selected !== identities.get('guest')) await seed(store);
     const app = createHttpApp({
       store: {
         ...store,
@@ -145,10 +155,8 @@ async function main() {
           return session && issuedSessions.has(session.id) ? session : null;
         },
       },
-      wechat: {
-        exchangeCode,
-        async qrCode() { throw new WeChatError('QR_GENERATION_FAILED', offlineQrMessage); },
-      },
+      wechat,
+      toolMembership,
       mediaStorage: createMediaStorage({ directory: join(directory, 'media'), publicOrigin: origin, secret: randomBytes(32) }),
       photoSolving: createPhotoSolving({ settings: createPhotoSolvingSettings(directory) }),
       onError: report,

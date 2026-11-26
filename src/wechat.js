@@ -1,5 +1,7 @@
 'use strict';
 
+const { createHmac } = require('node:crypto');
+
 class WeChatError extends Error {
   constructor(code, message) {
     super(message);
@@ -11,6 +13,9 @@ const endpoint = 'https://api.weixin.qq.com';
 const openidPattern = /^[A-Za-z0-9_-]{6,128}$/;
 const qrVersions = new Set(['develop', 'trial', 'release']);
 const pngPrefix = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+const hmacSha256 = (key, body) => createHmac('sha256', key).update(body, 'utf8').digest('hex');
+const paySignature = (uri, body, key) => hmacSha256(key, `${uri}&${body}`);
 
 // The WeChat API acts on the Mini Program's own AppID. Never use the claimed OpenID from a request body.
 function createWeChat({ appId, appSecret, fetchImpl = globalThis.fetch, now = Date.now }) {
@@ -39,17 +44,23 @@ function createWeChat({ appId, appSecret, fetchImpl = globalThis.fetch, now = Da
     }
   }
 
-  async function exchangeCode(code) {
+  async function exchangeSession(code) {
     const url = new URL('/sns/jscode2session', endpoint);
     url.search = new URLSearchParams({ appid: appId, secret: appSecret, js_code: code, grant_type: 'authorization_code' });
     const data = await json(await call(url));
-    if (typeof data?.openid === 'string' && openidPattern.test(data.openid)) return data.openid;
+    if (typeof data?.openid === 'string' && openidPattern.test(data.openid)) {
+      return { openid: data.openid, sessionKey: data.session_key };
+    }
     const errorCode = Number(data?.errcode);
     if ([40029, 40163].includes(errorCode)) throw new WeChatError('WECHAT_LOGIN', '微信登录凭证已失效，请重新打开小程序。');
     if ([40013, 40125, 41002, 41004].includes(errorCode)) {
       throw new WeChatError('WECHAT_CONFIG', '小程序的微信登录配置有误，请联系管理员。');
     }
     throw new WeChatError('WECHAT_UNAVAILABLE', '微信登录暂时不可用，请稍后重试。');
+  }
+
+  async function exchangeCode(code) {
+    return (await exchangeSession(code)).openid;
   }
 
   async function requestToken(force) {
@@ -114,7 +125,47 @@ function createWeChat({ appId, appSecret, fetchImpl = globalThis.fetch, now = Da
     throw new WeChatError('QR_GENERATION_FAILED', '生成小程序码失败，请检查微信认证和对应版本。');
   }
 
-  return { exchangeCode, qrCode };
+  async function virtualPaymentRequest(uri, payload, appKey) {
+    const body = JSON.stringify(payload);
+    const request = async (token) => {
+      const url = new URL(uri, endpoint);
+      url.searchParams.set('access_token', token);
+      if (appKey) url.searchParams.set('pay_sig', paySignature(uri, body, appKey));
+      const response = await call(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(body, 'utf8')) },
+        body,
+      });
+      if (appKey) return json(response);
+      // 发货确认没有定义响应体，但微信仍可用 JSON 报告错误。
+      try {
+        const content = await response.text();
+        return content.trim() ? JSON.parse(content) : {};
+      } catch {
+        throw new WeChatError('PAYMENT_UPSTREAM', '微信发货确认响应异常，请稍后重试。');
+      }
+    };
+    const token = await accessToken();
+    let result = await request(token);
+    if ([40001, 42001].includes(Number(result?.errcode))) {
+      const replacement = cachedToken?.value !== token ? await accessToken() : await accessToken(true);
+      result = await request(replacement);
+    }
+    if (!result || typeof result !== 'object' || Array.isArray(result) || Number(result.errcode ?? 0) !== 0) {
+      throw new WeChatError('PAYMENT_UPSTREAM', '微信订单服务暂时不可用，请稍后重试。');
+    }
+    return result;
+  }
+
+  return {
+    exchangeCode,
+    exchangeSession,
+    qrCode,
+    queryVirtualPayment: ({ openid, id }, appKey) => virtualPaymentRequest('/xpay/query_order', {
+      openid, env: 0, order_id: id,
+    }, appKey),
+    confirmVirtualDelivery: (wxOrderId) => virtualPaymentRequest('/xpay/notify_provide_goods', { wx_order_id: wxOrderId, env: 0 }),
+  };
 }
 
-module.exports = { createWeChat, WeChatError, openidPattern };
+module.exports = { createWeChat, WeChatError, openidPattern, hmacSha256, paySignature };

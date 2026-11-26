@@ -144,4 +144,43 @@ test('后台删除教师、学生和家长仅影响当前机构，保留作业�
   await call(betaHeaders, 'getStudent', { studentId: betaChild });
   const { data: detail } = await request('GET', directory, { headers });
   assert.deepEqual(detail.parents.map(({ id }) => id), [otherParent]);
+
+  const registrationCode = randomBytes(16).toString('base64url');
+  await setDocument(alpha, collections.invites, registrationCode, { kind: 'enrollment', type: 'parent' });
+  await setDocument(alpha, collections.config, 'enrollment-parent', { token: registrationCode, enabled: true });
+  const student = { name: '学生甲', age: 8, school: '测试小学', grade: '二年级' };
+  const registration = { token: registrationCode, type: 'parent', guardianConsent: true, student,
+    parent: { guardianName: '测试家长', relationship: '家长', contact1: '13000000001' } };
+
+  await call(parentHeaders, 'enrollmentInspect', { type: 'parent', organizationId: 'alpha' }, 403);
+  assert.equal((await call(parentHeaders, 'enrollmentInspect', { token: registrationCode })).data.type, 'parent');
+  const { data: reapplied } = await call(parentHeaders, 'enrollmentSubmit', registration);
+  assert.equal(reapplied.status, 'pending');
+  assert.equal((await call(parentHeaders, 'enrollmentSubmit', registration)).data.requestId, reapplied.requestId);
+  assert.equal((await getDocument(alpha, collections.accounts, parent)).active, false);
+  await call(parentHeaders, 'getStudent', { studentId: sibling }, 403);
+  await call(parentHeaders, 'enrollmentConfirm', { requestId: reapplied.requestId }, 409);
+
+  const reviewPath = directory + '/enrollment-requests/' + reapplied.requestId;
+  await request('PATCH', reviewPath, { headers, body: { decision: 'approve', studentId: child }, status: 404 });
+  const { data: reapproved } = await request('PATCH', reviewPath, { headers, body: { decision: 'new' } });
+  assert.equal(reapproved.status, 'active');
+  assert.notEqual(reapproved.studentId, child);
+  const restored = await getDocument(alpha, collections.accounts, parent);
+  assert.equal(restored.active, true);
+  assert.equal(restored.archivedAt, null);
+  assert.equal((await getDocument(alpha, collections.parentLinks, parentLinkId(parent, sibling))).active, false);
+  await call(parentHeaders, 'getStudent', { studentId: reapproved.studentId });
+  await call(parentHeaders, 'getStudent', { studentId: sibling }, 403);
+
+  await request('DELETE', directory + '/students/' + sibling, { headers });
+  assert.equal((await getDocument(alpha, collections.accounts, otherParent)).active, true);
+  await call(otherHeaders, 'enrollmentInspect', { token: registrationCode });
+  assert.equal((await call(otherHeaders, 'enrollmentSubmit', {
+    ...registration, student: { ...student, name: '学生乙' },
+  })).data.status, 'pending');
+
+  await setDocument(alpha, collections.accounts, formerParent, { role: 'parent', active: false });
+  const { token } = await store.createSession(formerParent);
+  await call({ authorization: 'Bearer ' + token }, 'enrollmentInspect', { token: registrationCode }, 403);
 });

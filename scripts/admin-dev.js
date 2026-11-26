@@ -9,7 +9,8 @@ const { hashAdminPassword } = require('../src/admin-auth');
 const { createAdminRouter } = require('../src/admin-http');
 const { createMediaStorage } = require('../src/media');
 const { createPhotoSolvingSettings } = require('../src/photo-solving-settings');
-const { loadEnv } = require('../src/config');
+const { createToolMembershipSettings } = require('../src/tool-membership-settings');
+const { loadEnv, toolMembershipConfig } = require('../src/config');
 const { registrationQrConfig } = require('./local-registration-qr');
 
 const directory = join(__dirname, '..', 'data', 'dev');
@@ -30,7 +31,8 @@ async function localPassword() {
 
 async function main() {
   if (process.env.NODE_ENV === 'production') throw new Error('本机后台联调入口仅用于开发。');
-  const qrConfig = registrationQrConfig(loadEnv());
+  const environment = loadEnv();
+  const qrConfig = registrationQrConfig(environment);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const passwordHash = await hashAdminPassword(await localPassword());
   const store = openStore({ filename: join(directory, 'tuoguan.sqlite') });
@@ -46,6 +48,9 @@ async function main() {
   app.use('/admin-api', createAdminRouter({
     store, username: 'admin', passwordHash, secure: false, mediaStorage,
     photoSolvingSettings: createPhotoSolvingSettings(directory),
+    toolMembershipSettings: createToolMembershipSettings(directory, {
+      ...toolMembershipConfig(environment), paymentDisabled: true,
+    }),
     ...qrConfig,
     origins: ['http://127.0.0.1:5173', 'http://localhost:5173'],
   }));
