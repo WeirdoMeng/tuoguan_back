@@ -206,6 +206,28 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
     const alternateAmy = { ...amy, parent: { ...alternate, guardian: '' } };
     assert.deepEqual(data.items.map(order => order.students), [[alternateAmy], [], [], [], [], [amy, ben, chloe], [amy, ben, chloe]]);
 
+    const search = async (keyword, options = {}) => {
+      const query = new URLSearchParams({ keyword, ...options });
+      return (await request('GET', '/tool-membership/orders?' + query, auth)).data;
+    };
+    const expectedOrderIds = ['Tstudents6', 'Tstudents1', 'Tstudents0'];
+    for (const keyword of [' aMY ', '13100000']) {
+      const firstPage = await search(keyword, { state: 'pending', pageSize: 1 });
+      const secondPage = await search(keyword, { state: 'pending', pageSize: 1, page: 2 });
+      assert.equal(firstPage.total, expectedOrderIds.length);
+      assert.equal(firstPage.summary.pendingOrderCount, expectedOrderIds.length);
+      assert.deepEqual(firstPage.summary, secondPage.summary);
+      assert.equal(firstPage.items[0].id, expectedOrderIds[0]);
+      assert.equal(secondPage.items[0].id, expectedOrderIds[1]);
+    }
+    for (const keyword of ['当前家长', '档案家长', '旧版称呼', '13100000002', 'Chloe']) {
+      assert.deepEqual((await search(keyword)).items.map(order => order.id), expectedOrderIds.slice(1));
+    }
+    for (const keyword of ['旧编号姓名', 'private-fixture-field', 'Archived organization child', 'Inactive child', 'Inactive link child']) {
+      assert.equal((await search(keyword)).total, 0);
+    }
+    assert.equal((await search('Amy', { state: 'refunded' })).total, 0);
+
     await link(alpha, buyer, 'sibling-id', 'sibling-link', { active: false });
     await link(alpha, buyer, 'shared-id', 'duplicate-link-b', { ...latest, relationship: '', createdAt: 2, updatedAt: 20 });
     await student(beta, 'shared-id', 'Chloe updated');
@@ -215,6 +237,8 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
       { ...amy, parent: { ...amy.parent, relationship: '' } }, { ...chloe, name: 'Chloe updated' },
     ]);
     assert.deepEqual(refreshed.summary, data.summary);
+    assert.equal((await search('Ben')).total, 0);
+    assert.equal((await search('Chloe updated')).total, 2);
   });
   await t.test('超级管理员按机构筛选家长、发放和取消会员资格，付费订单独立', async (t) => {
     const path = '/tool-membership/grants';
@@ -515,6 +539,119 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
     assert.equal(options.items.length, 1);
     await request('GET', '/organizations/beta/records/students?page=1', denied);
     await request('GET', '/organizations/alpha/records/students?page=0', { ...auth, status: 400, code: 'INVALID_INPUT' });
+  });
+
+  await t.test('学生分配情况、状态和归属老师可组合筛选', async () => {
+    const db = store.scope('alpha');
+    const firstTeacher = newId();
+    const secondTeacher = newId();
+    const inactiveTeacher = newId();
+    await setDocument(db, collections.accounts, firstTeacher, { role: 'teacher', active: true, name: '筛选老师甲' });
+    await setDocument(db, collections.accounts, secondTeacher, { role: 'teacher', active: true, name: '筛选老师乙' });
+    await setDocument(db, collections.accounts, inactiveTeacher, { role: 'teacher', active: false, name: '已停用老师' });
+    const firstStudent = newId();
+    const secondStudent = newId();
+    const disabledStudent = newId();
+    const unassignedStudent = newId();
+    const archivedStudent = newId();
+    const name = '筛选学生';
+    for (const [id, record] of [
+      [firstStudent, { active: true, teacherOpenid: firstTeacher }],
+      [secondStudent, { active: true, teacherOpenid: secondTeacher }],
+      [disabledStudent, { active: false, teacherOpenid: firstTeacher }],
+      [unassignedStudent, { active: true, teacherOpenid: inactiveTeacher }],
+      [archivedStudent, { active: false, archivedAt: Date.now(), teacherOpenid: firstTeacher }],
+    ]) {
+      await setDocument(db, collections.students, id, { name, ...record });
+    }
+    const auth = { cookie: institutionCookie };
+    const results = async filters => (await request('GET', '/organizations/alpha/records/students?' +
+      new URLSearchParams({ search: name, ...filters }), auth)).data;
+    const ids = async filters => (await results(filters)).items.map(({ id }) => id);
+    const activeAssigned = await results({ status: 'active', assignment: 'assigned', pageSize: 1 });
+    assert.equal(activeAssigned.total, 2);
+    assert.equal(activeAssigned.items.length, 1);
+    assert.equal(activeAssigned.hasMore, true);
+    assert.deepEqual(await ids({ status: 'active', assignment: 'assigned', teacherFilter: firstTeacher }), [firstStudent]);
+    assert.deepEqual(await ids({ status: 'disabled', assignment: 'assigned', teacherFilter: firstTeacher }), [disabledStudent]);
+    assert.deepEqual(await ids({ status: 'inactive', assignment: 'assigned', teacherFilter: firstTeacher }), [disabledStudent]);
+    assert.deepEqual(await ids({ status: 'active', assignment: 'unassigned' }), [unassignedStudent]);
+    assert.deepEqual(await ids({ status: 'active', teacherFilter: 'unassigned' }), [unassignedStudent]);
+    assert.deepEqual(await ids({ status: 'archived', assignment: 'assigned', teacherFilter: firstTeacher }), [archivedStudent]);
+    await request('GET', '/organizations/alpha/records/students?assignment=invalid', { ...auth, status: 400, code: 'INVALID_INPUT' });
+  });
+
+  await t.test('家长和审核按机构、类型及关键词组合筛选后分页', async () => {
+    const db = store.scope('alpha');
+    const student = newId();
+    const boundParent = newId();
+    const unboundParent = newId();
+    await setDocument(db, collections.students, student, { active: true, name: '筛选联调的孩子' });
+    await setDocument(db, collections.accounts, boundParent, { role: 'parent', active: true });
+    await setDocument(db, collections.accounts, unboundParent, {
+      role: 'parent', active: true, parentProfile: { guardian: 'FilterCase 旧家长', contact1: '13100000001' },
+    });
+    await setDocument(db, collections.parentLinks, newId(), {
+      active: true, studentId: student, parentOpenid: boundParent, guardianName: 'FilterCase 家长', contact2: '13100000002',
+    });
+    const auth = { cookie: institutionCookie };
+    const path = '/organizations/alpha/records/';
+    const records = async (kind, filters) => (await request('GET', path + kind + '?' + new URLSearchParams(filters), auth)).data;
+    const ids = data => data.items.map(({ id }) => id);
+    const parents = await records('parents', { search: 'filtercase', page: 1, pageSize: 1 });
+    assert.equal(parents.total, 2);
+    assert.equal(parents.hasMore, true);
+    assert.deepEqual(ids(await records('parents', { search: '联调的孩子', binding: 'bound' })), [boundParent]);
+    assert.deepEqual(ids(await records('parents', { search: '00000002', binding: 'unbound' })), []);
+    assert.deepEqual(ids(await records('parents', { search: '00000002', binding: 'bound' })), [boundParent]);
+    assert.deepEqual(ids(await records('parents', { search: 'filtercase 旧家长', binding: 'unbound' })), [unboundParent]);
+
+    const approved = newId();
+    const handled = newId();
+    const teacher = newId();
+    for (const [id, status, createdAt] of [[approved, 'approved', 1], [handled, 'active', 2]]) {
+      await setDocument(db, collections.enrollmentRequests, id, {
+        type: 'parent', status, createdAt, student: { name: '筛选联调的孩子' },
+        parent: { guardianName: 'FilterCase 家长', contact2: '13100000002' },
+      });
+    }
+    await setDocument(db, collections.enrollmentRequests, teacher, {
+      type: 'teacher', status: 'pending', createdAt: 3, teacher: { name: 'FilterCase 教师', phone: '13100000003' },
+    });
+    const requests = await records('requests', { search: 'filtercase', type: 'parent', page: 1, pageSize: 1 });
+    assert.deepEqual(ids(requests), [approved]);
+    assert.equal(requests.total, 2);
+    assert.deepEqual(requests.statusCounts, { all: 2, pending: 1, handled: 1 });
+    const handledPage = await records('requests', { search: '联调的孩子', type: 'parent', status: 'handled' });
+    assert.deepEqual(ids(handledPage), [handled]);
+    assert.deepEqual(handledPage.statusCounts, requests.statusCounts);
+    assert.deepEqual(ids(await records('requests', { search: '00000003', type: 'teacher', status: 'pending' })), [teacher]);
+    assert.deepEqual(ids(await records('requests', { search: '00000003', type: 'parent' })), []);
+    await request('GET', '/organizations/beta/records/parents?binding=bound', denied);
+    await request('GET', '/organizations/beta/records/requests?type=parent', denied);
+  });
+
+  await t.test('后台账号按授权机构和状态组合筛选后分页', async () => {
+    const auth = { cookie: platformCookie };
+    const username = 'fixture-account-filter';
+    await request('POST', '/accounts', {
+      ...auth, body: { username, password: randomBytes(24).toString('base64url'), organizationIds: ['alpha', 'beta'] },
+    });
+    await request('PATCH', '/accounts/' + username, { ...auth, body: { active: false } });
+    const accountPage = async filters => (await request('GET', '/accounts?' + new URLSearchParams({
+      page: 1, pageSize: 1, ...filters,
+    }), auth)).data;
+    for (const organizationId of ['alpha', 'beta']) {
+      const page = await accountPage({ organizationId, status: 'disabled' });
+      assert.deepEqual(page.items.map(item => item.username), [username]);
+      assert.deepEqual(page.organizationNames, { alpha: 'alpha', beta: 'beta' });
+      assert.equal(page.total, 1);
+    }
+    const enabled = await accountPage({ organizationId: 'alpha', status: 'active' });
+    assert.ok(enabled.total >= 2);
+    assert.equal(enabled.hasMore, true);
+    assert.equal((await accountPage({ organizationId: 'beta', status: 'active' })).total, 0);
+    await request('GET', '/accounts?organizationId=alpha&status=active', denied);
   });
 
   await request('PATCH', '/accounts/' + institution.username, {

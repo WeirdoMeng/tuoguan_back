@@ -120,18 +120,33 @@ function matchesSearch(values, search) {
 }
 
 function organizationRecordPage(detail, kind, input) {
-  if (kind === 'parents') return pageItems(detail.parents, input);
-  if (kind !== 'teachers' && kind !== 'students') fail('INVALID_INPUT', '请选择有效的记录类别');
-  const archiveMode = input.status === 'archived';
   const search = text(input.search, '搜索内容', 120).toLocaleLowerCase();
+  if (kind === 'parents') {
+    const binding = input.binding || 'all';
+    if (!['all', 'bound', 'unbound'].includes(binding)) fail('INVALID_INPUT', '请选择有效的家长绑定状态');
+    const parents = detail.parents.filter(parent =>
+      (binding === 'all' || (parent.students.length > 0) === (binding === 'bound')) &&
+      matchesSearch([parent.guardianName, parent.guardian, parent.contact1, parent.contact2,
+        ...parent.students.map(student => student.name)], search));
+    return pageItems(parents, input);
+  }
+  if (kind !== 'teachers' && kind !== 'students') fail('INVALID_INPUT', '请选择有效的记录类别');
+  const status = input.status === 'inactive' ? 'disabled' : input.status;
+  const archiveMode = status === 'archived';
   const teacherMode = kind === 'teachers';
+  const { assignment, teacherFilter } = input;
+  if (!teacherMode && !archiveMode && assignment && !['all', 'assigned', 'unassigned'].includes(assignment)) {
+    fail('INVALID_INPUT', '请选择有效的学生分配状态');
+  }
   const records = detail[kind].filter(item => {
     if ((item.status === 'archived') !== archiveMode) return false;
-    if (!archiveMode && input.status && input.status !== 'all' && item.status !== input.status) return false;
+    if (!archiveMode && status && status !== 'all' && item.status !== status) return false;
     if (teacherMode) return matchesSearch([item.name, item.phone, item.openid], search);
-    const filter = input.teacherFilter;
-    if (!archiveMode && filter && (filter === 'unassigned' ? Boolean(item.teacherOpenid) : item.teacherOpenid !== filter)) {
-      return false;
+    if (!archiveMode) {
+      if (assignment && assignment !== 'all' && item.assignmentStatus !== assignment) return false;
+      if (teacherFilter && (teacherFilter === 'unassigned' ? Boolean(item.teacherOpenid) : item.teacherOpenid !== teacherFilter)) {
+        return false;
+      }
     }
     return matchesSearch([item.name, item.school, item.grade], search) ||
       [item, ...item.boundParentContacts].some(contact => matchesSearch(

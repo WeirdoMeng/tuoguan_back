@@ -50,10 +50,16 @@ function createMealContentRouter({ store, mediaStorage, now = Date.now }) {
   }));
 
   router.get('/posts', respond(async (req, tx, publications, _actor, imageUrl) => {
-    const filters = { type: 'meal', archivedAt: null };
-    const date = req.query.date;
-    if (date !== undefined && date !== '') filters.date = day(date);
-    const { data } = await tx.collection(collections.posts).where(filters)
+    const { date, startDate, endDate } = req.query;
+    const { and, gte, lte } = tx.command;
+    const filters = [{ type: 'meal', archivedAt: null }];
+    const start = startDate === undefined || startDate === '' ? '' : day(startDate);
+    const end = endDate === undefined || endDate === '' ? '' : day(endDate);
+    if (start && end && start > end) fail('INVALID_DATE', '起始日期不得晚于结束日期。');
+    if (date !== undefined && date !== '') filters.push({ date: day(date) });
+    if (start) filters.push({ date: gte(start) });
+    if (end) filters.push({ date: lte(end) });
+    const { data } = await tx.collection(collections.posts).where(and(filters))
       .orderBy('date', 'desc').orderBy('createdAt', 'desc').orderBy('_id', 'desc').get();
     const page = pageItems(data, req.query);
     return { ...page, items: await publications.postPreviews(tx, page.items, undefined, imageUrl) };

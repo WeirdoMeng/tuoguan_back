@@ -855,7 +855,7 @@ function openStore({ filename, now = Date.now }) {
   const storyFields = `id, tool_key AS toolKey, title, description, transcript, sort_order AS "order", published, cover_id AS coverId,
     cover_mime AS coverMime, audio_id AS audioId, ad_enabled AS adEnabled, ad_probability AS adProbability, revision`;
   const storyFilter = `
-    WHERE tool_key = ? AND (? = 0 OR published = 1) AND (instr(lower(title), lower(?)) > 0 OR instr(lower(description), lower(?)) > 0)
+    WHERE tool_key = ? AND (published = ? OR ? IS NULL) AND (instr(lower(title), lower(?)) > 0 OR instr(lower(description), lower(?)) > 0)
   `;
   const countStories = connection.prepare(`SELECT count(*) AS total FROM platform_stories ${storyFilter}`);
   const readStories = connection.prepare(`
@@ -1066,8 +1066,9 @@ function openStore({ filename, now = Date.now }) {
     getPlatformToolIcon: (id) => schedule(() => plain(readPlatformToolIcon.get(id))),
     createPlatformToolIcon: (iconId, { organizationId, id, mime }) => schedule(() =>
       insertPlatformToolIcon.run(iconId, organizationId, id, mime)),
-    listStories: ({ keyword, publishedOnly, page, pageSize, toolKey = storyToolKey }) => schedule(() => {
-      const filter = [toolKey, Number(publishedOnly), keyword, keyword];
+    listStories: ({ keyword, published, page, pageSize, toolKey = storyToolKey }) => schedule(() => {
+      const publishedValue = published == null ? null : Number(published);
+      const filter = [toolKey, publishedValue, publishedValue, keyword, keyword];
       const { total } = countStories.get(...filter);
       const start = (page - 1) * pageSize;
       const items = start < total ? readStories.all(...filter, pageSize, start).map(storyRecord) : [];

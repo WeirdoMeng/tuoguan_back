@@ -12,7 +12,7 @@ const { createMealExpenseRouter } = require('./admin-meal-expenses');
 const { createAdminStoryRouter } = require('./story-http');
 const { createAdminTools, maxToolIconBytes } = require('./tools');
 const { personnelMenuKey, financeMenuKey, mealsMenuKey } = require('./admin-menus');
-const { BusinessError, fail } = require('./validation');
+const { BusinessError, fail, text } = require('./validation');
 const { pageItems, requestsPage } = require('./pagination');
 
 const cookieName = 'tuoguan_admin_session';
@@ -187,9 +187,15 @@ function createAdminRouter({
   });
 
   router.get('/accounts', platformOnly, async (req, res) => {
-    const result = await accounts.listAccounts();
-    if (!requestsPage(req.query)) return success(res, result);
-    const page = pageItems(result.items, req.query);
+    const organizationId = text(req.query.organizationId, '机构标识', 64);
+    const status = req.query.status || 'all';
+    if (!['all', 'active', 'disabled'].includes(status)) fail('INVALID_INPUT', '请选择有效的后台账号状态');
+    const { items: accountsList } = await accounts.listAccounts();
+    const items = accountsList.filter(account =>
+      (!organizationId || account.organizationIds.includes(organizationId)) &&
+      (status === 'all' || (account.active !== false) === (status === 'active')));
+    if (!requestsPage(req.query)) return success(res, { items });
+    const page = pageItems(items, req.query);
     const ids = new Set(page.items.flatMap(({ organizationIds }) => organizationIds));
     const { items: organizations } = await data.listOrganizations();
     const organizationNames = Object.fromEntries(organizations.filter(({ id }) => ids.has(id)).map(({ id, name }) => [id, name]));

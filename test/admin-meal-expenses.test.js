@@ -9,6 +9,7 @@ const { join } = require('node:path');
 const test = require('node:test');
 const { hashAdminPassword } = require('../src/admin-auth');
 const { createAdminRouter } = require('../src/admin-http');
+const { createAdminMealExpenses } = require('../src/admin-meal-expenses');
 const { collections, getDocument } = require('../src/business-database');
 const { createHttpApp } = require('../src/http');
 const { createMediaStorage } = require('../src/media');
@@ -95,14 +96,16 @@ async function fixture(t) {
   };
 }
 
-test('餐食支出按北京月份和类别汇总、跨页统计，保存重试及编辑版本一致', async t => {
-  const { store, platform: cookie, call } = await fixture(t);
+test('餐食支出按北京月份、类别和凭证状态汇总，跨页统计及保存重试一致', async t => {
+  const { store, platform: cookie, call, upload } = await fixture(t);
   const add = async body => (await call('POST', scope, { cookie, body })).data.expense;
-  const first = await add(firstExpense);
+  const { id: receipt } = (await upload(cookie)).data;
+  const firstInput = { ...firstExpense, assetIds: [receipt] };
+  const first = await add(firstInput);
   assert.equal(first.revision, 1);
   assert.equal(first.createdBy, 'fixture-platform');
-  assert.equal((await add(firstExpense)).id, first.id);
-  await call('POST', scope, { cookie, body: { ...firstExpense, amount: 999 }, status: 409 });
+  assert.equal((await add(firstInput)).id, first.id);
+  await call('POST', scope, { cookie, body: { ...firstInput, amount: 999 }, status: 409 });
   const second = await add({ ...firstExpense, requestId: 'meal-expense-2', date: '2026-11-15', category: 'supplies', amount: 2300 });
   await add({ ...firstExpense, requestId: 'meal-expense-3', date: '2026-10-31', amount: 1000 });
   await call('POST', scope, { cookie, body: { ...firstExpense, requestId: 'amount-too-large', amount: Number.MAX_SAFE_INTEGER }, status: 400 });
@@ -117,6 +120,20 @@ test('餐食支出按北京月份和类别汇总、跨页统计，保存重试�
   const { data: filtered } = await call('GET', scope + '?category=ingredients&search=market', { cookie });
   assert.equal(filtered.summary.count, 1);
   assert.equal(filtered.items[0].id, first.id);
+  const withProof = (await call('GET', scope + '?receiptStatus=with&pageSize=1', { cookie })).data;
+  assert.equal(withProof.total, 1);
+  assert.equal(withProof.hasMore, false);
+  assert.deepEqual(withProof.items.map(item => item.id), [first.id]);
+  assert.equal(withProof.summary.total, firstExpense.amount);
+  const withoutProof = (await call('GET', scope + '?receiptStatus=without&search=market', { cookie })).data;
+  assert.deepEqual(withoutProof.items.map(item => item.id), [second.id]);
+  assert.equal(withoutProof.summary.total, 2300);
+  const exportFilter = { month: '2026-11', receiptStatus: 'with' };
+  const exported = await createAdminMealExpenses({ store }).exportRecords('alpha', exportFilter, 'fixture-platform');
+  assert.equal(exported.filters.receiptStatus, 'with');
+  assert.deepEqual(exported.records.map(record => record._id), [first.id]);
+  assert.deepEqual(exported.summary, withProof.summary);
+  await call('GET', scope + '?receiptStatus=invalid', { cookie, status: 400 });
   const path = scope + '/' + first.id;
   const patch = { revision: first.revision, requestId: 'adjust-expense-1', category: 'other', amount: 15000 };
   const { data: changed } = await call('PATCH', path, { cookie, body: patch });

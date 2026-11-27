@@ -114,15 +114,18 @@ function createAdminMealExpenses({ store, mediaStorage, now = Date.now, miniProg
   function listFilters(input) {
     const month = text(input.month, '查询月份', 7) || shanghaiDate.format(now()).slice(0, 7);
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) fail('INVALID_DATE', '请选择有效月份。');
-    return { month, category: categoryValue(input.category), search: text(input.search, '搜索关键词', 100) };
+    const receiptStatus = text(input.receiptStatus, '凭证状态', 10);
+    if (receiptStatus && receiptStatus !== 'with' && receiptStatus !== 'without') fail('INVALID_INPUT', '请选择有效的凭证状态。');
+    return { month, receiptStatus, category: categoryValue(input.category), search: text(input.search, '搜索关键词', 100) };
   }
 
-  async function filteredRecords(tx, { month, category, search }) {
+  async function filteredRecords(tx, { month, category, receiptStatus, search }) {
     const records = await monthlyRecords(tx, month, category);
-    if (!search) return records;
+    if (!search && !receiptStatus) return records;
     const keyword = search.toLowerCase();
-    return records.filter(record => [record.merchant, record.handler, record.note]
-      .some(value => value.toLowerCase().includes(keyword)));
+    return records.filter(record =>
+      (!receiptStatus || Boolean(record.assetIds?.length) === (receiptStatus === 'with')) &&
+      (!keyword || [record.merchant, record.handler, record.note].some(value => value.toLowerCase().includes(keyword))));
   }
 
   async function requireExpense(tx, id) {

@@ -94,11 +94,6 @@ function orderReport(db, input, readStudents) {
     filters.push('state = ?');
     params.push(input.state);
   }
-  if (input.keyword?.trim()) {
-    const keyword = input.keyword.trim().toLowerCase();
-    filters.push(`(${['id', 'wx_order_id', 'openid', 'product_id'].map(column => `instr(lower(${column}), ?) > 0`).join(' OR ')})`);
-    params.push(keyword, keyword, keyword, keyword);
-  }
   if (start) {
     filters.push('created_at >= ?');
     params.push(Date.parse(start + 'T00:00:00+08:00'));
@@ -107,6 +102,19 @@ function orderReport(db, input, readStudents) {
     filters.push('created_at < ?');
     params.push(Date.parse(end + 'T00:00:00+08:00') + dayMillis);
   }
+  const where = () => filters.length ? 'WHERE ' + filters.join(' AND ') : '';
+  const keyword = input.keyword?.trim().toLowerCase();
+  if (keyword) {
+    const buyers = db.prepare(`SELECT DISTINCT openid FROM tool_membership_orders ${where()}`).all(...params);
+    const matchedBuyers = new Set();
+    for (const { openid, name, parent } of readStudents(buyers.map(buyer => buyer.openid))) {
+      const namesAndPhones = [name, parent.guardianName || parent.guardian, parent.contact1, parent.contact2];
+      if (namesAndPhones.some(value => value.toLowerCase().includes(keyword))) matchedBuyers.add(openid);
+    }
+    const identifierMatches = ['id', 'wx_order_id', 'openid', 'product_id'].map(column => `instr(lower(${column}), ?) > 0`);
+    filters.push(`(${identifierMatches.join(' OR ')} OR openid IN (SELECT value FROM json_each(?)))`);
+    params.push(keyword, keyword, keyword, keyword, JSON.stringify([...matchedBuyers]));
+  }
 
   const rows = db.prepare(`
     WITH filtered AS (
@@ -114,7 +122,7 @@ function orderReport(db, input, readStudents) {
         wx_order_id AS wxOrderId, created_at AS createdAt, paid_at AS paidAt,
         ${confirmedPaid} AS paidFen,
         CASE WHEN state = 'refunded' THEN refunded_fen ELSE 0 END AS refundedFen
-      FROM tool_membership_orders ${filters.length ? 'WHERE ' + filters.join(' AND ') : ''}
+      FROM tool_membership_orders ${where()}
     ), totals AS (
       SELECT COUNT(*) AS orderCount, COUNT(CASE WHEN state IN (${entitledStates}, 'refunded') THEN 1 END) AS paidOrderCount,
         COUNT(CASE WHEN state = 'refunded' THEN 1 END) AS refundedOrderCount,

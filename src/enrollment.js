@@ -427,8 +427,18 @@ function createEnrollment({ db, organization, qrCode, now = Date.now }) {
   async function listRequests(input = {}, reader = db) {
     const status = input.status ?? 'all';
     if (!['all', 'pending', 'handled'].includes(status)) fail('INVALID_INPUT', '请选择有效的审核状态。');
-    const requests = await collectRecords(reader.collection(collections.enrollmentRequests)
-      .orderBy('createdAt', 'desc').orderBy('_id', 'asc'));
+    const typeFilter = input.type || 'all';
+    if (!['all', 'teacher', 'parent'].includes(typeFilter)) fail('INVALID_INPUT', '请选择有效的申请类型。');
+    const search = text(input.search, '搜索内容', 120).toLocaleLowerCase();
+    const requests = (await collectRecords(reader.collection(collections.enrollmentRequests)
+      .orderBy('createdAt', 'desc').orderBy('_id', 'asc'))).filter(request => {
+      if (typeFilter !== 'all' && request.type !== typeFilter) return false;
+      if (!search) return true;
+      const { teacher, student, parent } = request;
+      const fields = request.type === 'teacher' ? [teacher?.name, teacher?.phone]
+        : [student?.name, parent?.guardianName, parent?.guardian, parent?.contact1, parent?.contact2];
+      return fields.some(value => String(value ?? '').toLocaleLowerCase().includes(search));
+    });
     const pending = requests.filter((request) => isEnrollmentActionable(request.status));
     const handled = requests.filter((request) => !isEnrollmentActionable(request.status));
     const filtered = status === 'all' ? pending.concat(handled) : status === 'pending' ? pending : handled;

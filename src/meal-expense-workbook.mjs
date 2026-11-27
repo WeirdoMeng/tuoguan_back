@@ -1,6 +1,7 @@
 import writeExcelFile from 'write-excel-file/node';
 
 const categoryLabels = { ingredients: '食材采购', catering: '外购餐食', supplies: '餐具耗材', other: '其他支出' };
+const receiptLabels = { with: '有凭证', without: '无凭证' };
 const headerStyle = { backgroundColor: '#174536', textColor: '#FFFFFF', fontWeight: 'bold', alignVertical: 'center', height: 27 };
 const metadataStyle = { backgroundColor: '#EEF4E9', textColor: '#18372D', alignVertical: 'center' };
 const totalStyle = { ...metadataStyle, backgroundColor: '#DDEDD7', fontWeight: 'bold', height: 26 };
@@ -52,6 +53,7 @@ export async function createMealExpenseWorkbook({ organizationName, filters, rec
     ['所属机构', organizationName],
     ['费用月份', filters.month],
     ['费用类别', categoryLabels[filters.category] || '全部类别'],
+    ['凭证状态', receiptLabels[filters.receiptStatus] || '全部'],
     ['搜索关键词', filters.search || '全部记录'],
   ];
   const categoryRows = summary.categories

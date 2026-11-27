@@ -102,7 +102,10 @@ function createStoryLibrary(store, { mediaStorage } = {}) {
   async function list(query = {}, publishedOnly = false) {
     const { page, pageSize } = pageItems([], query);
     const keyword = text(query.keyword, '搜索关键词', 100);
-    return store.listStories({ page, pageSize, keyword, publishedOnly, toolKey: storyKey(query.toolKey) });
+    const status = publishedOnly ? 'published' : query.status ?? '';
+    if (!['', 'all', 'published', 'draft'].includes(status)) fail('INVALID_INPUT', '请选择有效的故事发布状态。');
+    const published = status === 'published' ? true : status === 'draft' ? false : null;
+    return store.listStories({ page, pageSize, keyword, published, toolKey: storyKey(query.toolKey) });
   }
 
   async function find(id, toolKey) {

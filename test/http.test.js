@@ -1713,6 +1713,13 @@ test('Web 发布编辑餐食与小程序互通，分页、原记录保存和日�
   assert.deepEqual(accepted(await admin('GET', '/posts?date=2030-07-30')).items, []);
   assert.deepEqual(accepted(await f.adminRequest('GET', betaPath + filter, undefined, cookie)).items.map(item => item.id), [outside.id]);
   rejected(await admin('GET', '/posts?date=2030-02-30'), 400, 'INVALID_DATE');
+  const range = '?startDate=2030-07-14&endDate=2030-07-16&pageSize=2';
+  const rangeFirst = accepted(await admin('GET', '/posts' + range + '&page=1'));
+  assert.equal(rangeFirst.total, 3);
+  assert.deepEqual(new Set(rangeFirst.items.map(item => item.id)), new Set([post.id, sameDay.id]));
+  assert.deepEqual(accepted(await admin('GET', '/posts' + range + '&page=2')).items.map(item => item.id), [miniMeal.id]);
+  assert.deepEqual(accepted(await admin('GET', '/posts?endDate=2030-07-15')).items.map(item => item.id), [miniMeal.id]);
+  rejected(await admin('GET', '/posts?startDate=2030-07-16&endDate=2030-07-14'), 400, 'INVALID_DATE');
   rejected(await admin('GET', '/posts/' + daily.id), 404, 'NOT_FOUND');
   rejected(await admin('PATCH', '/posts/' + daily.id, { ...input, revision: 0 }), 404, 'NOT_FOUND');
   rejected(await admin('DELETE', '/posts/' + daily.id), 404, 'NOT_FOUND');
@@ -2676,9 +2683,16 @@ test('启蒙故事支持后台分页维护与小程序播放，草稿和已撤�
   assert.equal(accepted(await admin('PATCH', '/stories/idiom-one' + idiomQuery, form({ transcript: revisedOriginal }))).story.transcript, revisedOriginal);
   rejected(await create('story-one', '重复故事', 3, true), 409, 'ALREADY_EXISTS');
   assert.equal((await create('not-a-clip', '错误音频', 3, true, Buffer.from('audio extension only'))).response.status, 400);
-  const draft = accepted(await admin('GET', '/stories?keyword=山上&page=1&pageSize=1'));
+  const draft = accepted(await admin('GET', '/stories?status=draft&keyword=山上&page=1&pageSize=1'));
+  assert.equal(draft.total, 1);
   assert.deepEqual(draft.items.map(({ id, published }) => ({ id, published })), [{ id: 'story-two', published: false }]);
   assert.deepEqual([draft.items[0].adEnabled, draft.items[0].adProbability], [true, 100]);
+  assert.deepEqual(accepted(await admin('GET', '/stories?status=draft&pageSize=1')).items.map(s => s.id), ['story-two']);
+  assert.deepEqual(accepted(await admin('GET', '/stories?status=published&pageSize=1')).items.map(s => s.id), ['story-one']);
+  assert.equal(accepted(await admin('GET', '/stories?status=published&keyword=山上')).total, 0);
+  assert.deepEqual(accepted(await admin('GET', '/stories' + idiomQuery + '&status=published')).items.map(s => s.id), ['idiom-one']);
+  assert.equal(accepted(await admin('GET', '/stories' + idiomQuery + '&status=draft')).total, 0);
+  rejected(await admin('GET', '/stories?status=invalid'), 400, 'INVALID_INPUT');
   for (const invalid of [{ adEnabled: 'on' }, { adProbability: -1 }, { adProbability: 101 }, { adProbability: 0.5 }]) {
     rejected(await admin('PATCH', '/stories/story-one', form(invalid)), 400, 'INVALID_INPUT');
   }
@@ -2696,6 +2710,7 @@ test('启蒙故事支持后台分页维护与小程序播放，草稿和已撤�
   };
   const published = accepted(await mini());
   assert.deepEqual(published.items.map(item => item.title), ['河边的风筝']);
+  assert.deepEqual(accepted(await mini('', parent, '&status=draft')).items.map(s => s.id), ['story-one']);
   assert.equal(Object.hasOwn(published.items[0], 'audioUrl'), false);
   assert.equal(Object.hasOwn(published.items[0], 'adEnabled'), false);
   await expectImage(f, published.items[0].coverUrl, png, 'image/png');
