@@ -12,6 +12,16 @@ const reconciliationInterval = 5 * 60 * 1000;
 const refundRecheckInterval = 24 * 60 * 60 * 1000;
 const shanghaiDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' });
 
+function matchesPaymentMetadata(metadata, attach) {
+  if (!metadata || metadata === attach) return true;
+  if (typeof metadata !== 'string') return false;
+  try {
+    return JSON.parse(metadata)?.attach === attach;
+  } catch {
+    return false;
+  }
+}
+
 function createToolMembership({ store, wechat, config = {}, readConfig = () => config, now = Date.now, onError = () => {} }) {
   const orders = store.toolMembershipOrders;
   const creating = new Set();
@@ -49,18 +59,24 @@ function createToolMembership({ store, wechat, config = {}, readConfig = () => c
   async function reconcile(order, appKey, { notification, recheckRefund = false } = {}) {
     if (order.state === 'refunded' && !recheckRefund) return 'refunded';
     if (!appKey) fail('PAYMENT_UNAVAILABLE', '支付服务暂未开通。');
-    let payment;
+    let lookup;
     try {
-      payment = (await wechat.queryVirtualPayment(order, appKey)).order;
+      lookup = await wechat.queryVirtualPayment(order, appKey);
     } catch {
       fail('PAYMENT_UPSTREAM', '暂时无法确认微信支付结果，请稍后再试。');
     } finally {
       await orders.markChecked(order.id, now());
     }
+    if (lookup?.orderMissing) {
+      // 未在微信建单的本地订单仍可接收后续查单和支付通知。
+      if (order.state === 'pending' && !order.wxOrderId && !notification) return 'pending';
+      fail('PAYMENT_UPSTREAM', '暂时无法确认微信支付结果，请稍后再试。');
+    }
+    const payment = lookup?.order;
     if (payment?.status === 0 && (!payment.order_id || payment.order_id === order.id)) return order.state;
     const { order_id, env_type, order_type, status, order_fee, paid_fee, paid_time, left_fee, wx_order_id, biz_meta } = payment || {};
     if (order_id !== order.id || env_type !== 1 || ![0, 7].includes(order_type) ||
-        (biz_meta && biz_meta !== order.attach)) {
+        !matchesPaymentMetadata(biz_meta, order.attach)) {
       fail('PAYMENT_ORDER_MISMATCH', '微信订单信息与本次开通订单不一致。');
     }
     if (status === 1) return order.state;

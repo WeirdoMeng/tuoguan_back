@@ -10,6 +10,7 @@ class WeChatError extends Error {
 }
 
 const endpoint = 'https://api.weixin.qq.com';
+const virtualPaymentQueryPath = '/xpay/query_order';
 const openidPattern = /^[A-Za-z0-9_-]{6,128}$/;
 const qrVersions = new Set(['develop', 'trial', 'release']);
 const pngPrefix = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -151,6 +152,10 @@ function createWeChat({ appId, appSecret, fetchImpl = globalThis.fetch, now = Da
       const replacement = cachedToken?.value !== token ? await accessToken() : await accessToken(true);
       result = await request(replacement);
     }
+    if (uri === virtualPaymentQueryPath && Number(result?.errcode) === 268490002 && typeof result?.errmsg === 'string' &&
+        /^数据不存在(?:\s*[,，]?\s+rid:\s*[a-z\d-]+)?$/i.test(result.errmsg.trim())) {
+      return { orderMissing: true };
+    }
     if (!result || typeof result !== 'object' || Array.isArray(result) || Number(result.errcode ?? 0) !== 0) {
       throw new WeChatError('PAYMENT_UPSTREAM', '微信订单服务暂时不可用，请稍后重试。');
     }
@@ -161,7 +166,7 @@ function createWeChat({ appId, appSecret, fetchImpl = globalThis.fetch, now = Da
     exchangeCode,
     exchangeSession,
     qrCode,
-    queryVirtualPayment: ({ openid, id }, appKey) => virtualPaymentRequest('/xpay/query_order', {
+    queryVirtualPayment: ({ openid, id }, appKey) => virtualPaymentRequest(virtualPaymentQueryPath, {
       openid, env: 0, order_id: id,
     }, appKey),
     confirmVirtualDelivery: (wxOrderId) => virtualPaymentRequest('/xpay/notify_provide_goods', { wx_order_id: wxOrderId, env: 0 }),

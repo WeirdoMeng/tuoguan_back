@@ -110,7 +110,7 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
     assert.deepEqual(data, {
       items: [{ id: 'Tthird', openid: 'buyer-b', productId: 'member-fixture', priceFen: 3990, state: 'refunded',
         wxOrderId: 'WX-Tthird', createdAt: fixtures[3].createdAt, paidAt: fixtures[3].createdAt + 1000,
-        paidFen: 3900, refundedFen: 750, students: [] }],
+        paidFen: 3900, refundedFen: 750, students: [], teachers: [] }],
       total: 3, page: 1, pageSize: 1,
       summary: { orderCount: 3, paidOrderCount: 3, refundedOrderCount: 1, pendingOrderCount: 0,
         activeMemberCount: 1, grossFen: 11880, refundFen: 750, netFen: 11130, unknownRefundCount: 0 },
@@ -180,7 +180,10 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
     await link(alpha, buyer, 'inactive-link-id', 'inactive-link', { active: false });
     await student(beta, 'wrong-org-id', 'Child in a different organization');
     await link(alpha, buyer, 'wrong-org-id', 'wrong-org-link');
-    await setDocument(alpha, collections.accounts, 'buyer-teacher', { role: 'teacher', active: true });
+    await setDocument(alpha, collections.accounts, 'buyer-teacher', { role: 'teacher', active: true, name: '测试教师甲' });
+    await setDocument(beta, collections.accounts, 'buyer-teacher', { role: 'teacher', active: true, name: '测试教师乙' });
+    await setDocument(archived, collections.accounts, 'buyer-teacher', { role: 'teacher', active: true, name: '停办机构教师' });
+    await setDocument(beta, collections.accounts, 'buyer-unbound', { role: 'teacher', active: false, name: '停用教师' });
     await setDocument(alpha, collections.accounts, 'buyer-disabled', { role: 'parent', active: false });
     await setDocument(beta, collections.accounts, 'buyer-disabled', { role: 'parent', archivedAt: 1 });
     await link(alpha, 'buyer-teacher', 'shared-id', 'teacher-link');
@@ -205,12 +208,18 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
       parent: { guardianName: '', relationship: '', guardian: '旧版称呼', contact1: '13100000201', contact2: '' } };
     const alternateAmy = { ...amy, parent: { ...alternate, guardian: '' } };
     assert.deepEqual(data.items.map(order => order.students), [[alternateAmy], [], [], [], [], [amy, ben, chloe], [amy, ben, chloe]]);
+    const teachers = [
+      { name: '测试教师甲', organizationId: 'orders-alpha', organizationName: 'orders-alpha' },
+      { name: '测试教师乙', organizationId: 'orders-beta', organizationName: 'orders-beta' },
+    ];
+    assert.deepEqual(data.items.map(order => order.teachers), [[], [], [], [], teachers, [], []]);
 
     const search = async (keyword, options = {}) => {
       const query = new URLSearchParams({ keyword, ...options });
       return (await request('GET', '/tool-membership/orders?' + query, auth)).data;
     };
     const expectedOrderIds = ['Tstudents6', 'Tstudents1', 'Tstudents0'];
+    assert.deepEqual((await search('测试教师乙')).items.map(order => order.id), ['Tstudents2']);
     for (const keyword of [' aMY ', '13100000']) {
       const firstPage = await search(keyword, { state: 'pending', pageSize: 1 });
       const secondPage = await search(keyword, { state: 'pending', pageSize: 1, page: 2 });
@@ -223,7 +232,8 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
     for (const keyword of ['当前家长', '档案家长', '旧版称呼', '13100000002', 'Chloe']) {
       assert.deepEqual((await search(keyword)).items.map(order => order.id), expectedOrderIds.slice(1));
     }
-    for (const keyword of ['旧编号姓名', 'private-fixture-field', 'Archived organization child', 'Inactive child', 'Inactive link child']) {
+    for (const keyword of ['旧编号姓名', 'private-fixture-field', 'Archived organization child', 'Inactive child', 'Inactive link child',
+      '停办机构教师', '停用教师']) {
       assert.equal((await search(keyword)).total, 0);
     }
     assert.equal((await search('Amy', { state: 'refunded' })).total, 0);
@@ -494,6 +504,27 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
     }
     assert.deepEqual((await request('GET', path, auth)).data, data);
   });
+  await t.test('体验版和开发版登记码仅向超级管理员开放', async () => {
+    const path = '/organizations/alpha/enrollment-codes/teacher';
+    for (const version of ['trial', 'develop']) {
+      await request('POST', path, {
+        cookie: institutionCookie, body: { operation: 'ensure', version }, status: 403, code: 'FORBIDDEN',
+      });
+      await request('POST', path, {
+        cookie: platformCookie, body: { operation: 'ensure', version }, status: 503, code: 'QR_NOT_CONFIGURED',
+      });
+    }
+    for (const versions of [{ envVersion: 'trial' }, { version: 'trial', envVersion: 'release' }]) {
+      await request('POST', path, {
+        cookie: institutionCookie, body: { operation: 'ensure', ...versions },
+        status: 403, code: 'FORBIDDEN',
+      });
+    }
+    await request('POST', path, {
+      cookie: institutionCookie, body: { operation: 'ensure', version: 'release', envVersion: 'trial' },
+      status: 503, code: 'QR_NOT_CONFIGURED',
+    });
+  });
   const denied = { cookie: institutionCookie, status: 403, code: 'FORBIDDEN' };
   await request('GET', '/organizations/beta', denied);
   await request('GET', '/accounts', denied);
@@ -522,6 +553,7 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
     assert.deepEqual(accounts.organizationNames, { alpha: 'alpha' });
     const summary = (await request('GET', '/organizations/alpha?view=summary', auth)).data;
     assert.deepEqual(summary.counts, { teachers: 2, students: 2, parents: 2, requests: 2, unassigned: 2 });
+    const personnelCounts = { teachers: 2, students: 2, parents: 2 };
     for (const kind of ['teachers', 'students', 'parents', 'requests']) {
       const path = '/organizations/alpha/records/' + kind;
       const first = (await request('GET', path + '?page=1&pageSize=1', auth)).data;
@@ -530,10 +562,15 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
       assert.equal(first.hasMore, true);
       assert.equal(second.hasMore, false);
       assert.notDeepEqual(first.items, second.items);
+      if (kind !== 'requests') {
+        assert.deepEqual(first.counts, personnelCounts);
+        assert.deepEqual(second.counts, personnelCounts);
+      }
     }
     const filtered = (await request('GET', '/organizations/alpha/records/students?page=1&pageSize=1&search=' + encodeURIComponent('学生乙'), auth)).data;
     assert.deepEqual(filtered.items.map(({ name }) => name), ['学生乙']);
     assert.equal(filtered.total, 1);
+    assert.deepEqual(filtered.counts, personnelCounts);
     const options = (await request('GET', '/organizations/alpha/options/teachers?page=1&pageSize=1', auth)).data;
     assert.equal(options.total, 2);
     assert.equal(options.items.length, 1);

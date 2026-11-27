@@ -229,6 +229,11 @@ const schema = `
 
 const enabledMembershipAccount = "json_type(account.body, '$.active') IS NOT 'false'";
 const parentMembershipAccount = "json_extract(account.body, '$.role') = 'parent'";
+const teacherMembershipAccount = `
+  json_extract(account.body, '$.role') = 'teacher'
+  AND COALESCE(json_extract(account.body, '$.status'), 'active') = 'active'
+  AND json_extract(account.body, '$.archivedAt') IS NULL
+`;
 const activeParentLinkForAccount = `
   link.organization_id = account.organization_id AND link.collection = 'mmw_parent_links'
   AND json_extract(link.body, '$.parentOpenid') = account.id AND json_type(link.body, '$.active') = 'true'
@@ -244,9 +249,7 @@ const membership = `
     ON account.organization_id = organization.id AND account.collection = 'mmw_accounts' AND account.id = ?
   WHERE organization.archived_at IS NULL AND ${enabledMembershipAccount}
     AND (
-      (json_extract(account.body, '$.role') = 'teacher'
-        AND COALESCE(json_extract(account.body, '$.status'), 'active') = 'active'
-        AND json_extract(account.body, '$.archivedAt') IS NULL)
+      (${teacherMembershipAccount})
       OR (
         ${parentMembershipAccount}
         AND EXISTS (
@@ -762,6 +765,14 @@ function openStore({ filename, now = Date.now }) {
     json_each(?) AS buyer CROSS JOIN organizations AS organization
     ${membershipAccounts} AND account.id = buyer.value
   `, '', 'organizationName, organizationId, name, id');
+  const readOrderTeachers = connection.prepare(`
+    SELECT account.id AS openid, CAST(COALESCE(json_extract(account.body, '$.name'), '') AS TEXT) AS name,
+      organization.id AS organizationId, organization.name AS organizationName
+    FROM json_each(?) AS buyer CROSS JOIN organizations AS organization
+    ${membershipAccounts} AND account.id = buyer.value
+    WHERE organization.archived_at IS NULL AND ${enabledMembershipAccount} AND ${teacherMembershipAccount}
+    ORDER BY organizationName, organizationId
+  `);
   const readGrantParentStudents = prepareParentStudents(`
     organizations AS organization ${membershipAccounts}
   `, 'AND organization.id = ? AND (? IS NULL OR account.id = ?)',
@@ -914,8 +925,10 @@ function openStore({ filename, now = Date.now }) {
     writeDocument.run(id, name, key, JSON.stringify(body));
   }
 
-  const toolMembershipOrders = membershipOrders(connection, schedule, inTransaction,
-    openids => readOrderStudents.all(JSON.stringify(openids)).map(membershipOrderStudent));
+  const toolMembershipOrders = membershipOrders(connection, schedule, inTransaction, {
+    readStudents: openids => readOrderStudents.all(JSON.stringify(openids)).map(membershipOrderStudent),
+    readTeachers: openids => readOrderTeachers.all(JSON.stringify(openids)),
+  });
   const toolMembershipGrants = membershipGrants(connection, schedule, inTransaction, (id, parentId, keyword) => {
     if (!readOrganization.get(id)) fail('NOT_FOUND', '机构不存在');
     const parents = new Map();

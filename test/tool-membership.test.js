@@ -75,7 +75,8 @@ async function fixture(t, enabled = true, readConfig, { filename = ':memory:', w
       if (!weChatAvailable) throw new Error('service unavailable');
       assert.equal(order.openid, member);
       queriedKeys.push(appKey);
-      return { order: platform.get(order.id) ?? { status: 0 } };
+      const response = platform.get(order.id);
+      return response === null ? { orderMissing: true } : { order: response ?? { status: 0 } };
     },
     async confirmVirtualDelivery(id) {
       if (!ackAvailable) throw new Error('delivery unavailable');
@@ -128,6 +129,7 @@ async function fixture(t, enabled = true, readConfig, { filename = ':memory:', w
   }
 
   return { post, action, paid, notify, toolMembership, acknowledged, queriedKeys, errors, origin, clientTime, store, close, adminLogin,
+    missing: id => platform.set(id, null),
     setTime: at => { time = at; },
     advance: () => { time += reconciliationInterval; },
     suspendWeChat: (value) => { weChatAvailable = !value; },
@@ -440,6 +442,52 @@ test('checkout signs the exact 3990-fen order and checks authenticated identity,
   assert.deepEqual(f.acknowledged, ['微信订单-' + outTradeNo]);
 });
 
+test('微信查单返回 JSON 透传字段时，关闭的订单可以重新下单，付款仍校验 attach', async t => {
+  const f = await fixture(t);
+  const { data: first } = await f.post('create-order', { code: 'fixture-code' });
+  const { attach } = JSON.parse(first.payment.signData);
+  f.paid(first.outTradeNo, { status: 6, paid_fee: undefined, left_fee: undefined, biz_meta: JSON.stringify({ attach }) });
+
+  const retry = await f.post('create-order', { code: 'fixture-code' });
+  assert.equal(retry.http, 200);
+  assert.notEqual(retry.data.outTradeNo, first.outTradeNo);
+  assert.equal((await f.store.toolMembershipOrders.read(first.outTradeNo)).state, 'closed');
+  assert.equal(await f.store.hasToolMembership(member), false);
+  assert.deepEqual(f.acknowledged, []);
+
+  const { outTradeNo, payment } = retry.data;
+  f.paid(outTradeNo, { biz_meta: JSON.stringify({ attach }) });
+  assert.equal((await f.post('confirm-order', { outTradeNo })).error.code, 'PAYMENT_ORDER_MISMATCH');
+  assert.equal(await f.store.hasToolMembership(member), false);
+  f.paid(outTradeNo, { biz_meta: JSON.stringify({ attach: JSON.parse(payment.signData).attach }) });
+  assert.deepEqual((await f.post('confirm-order', { outTradeNo })).data, { lifetimeMember: true, status: 'delivered' });
+  assert.deepEqual(f.acknowledged, ['微信订单-' + outTradeNo]);
+});
+
+test('微信查不到未支付的旧单时允许重试，迟到的付款仍按原单确认', async t => {
+  const f = await fixture(t);
+  const { data: first } = await f.post('create-order', { code: 'fixture-code' });
+  f.missing(first.outTradeNo);
+  assert.deepEqual((await f.post('confirm-order', { outTradeNo: first.outTradeNo })).data, {
+    lifetimeMember: false, status: 'pending',
+  });
+
+  const retry = await f.post('create-order', { code: 'fixture-code' });
+  assert.equal(retry.http, 200);
+  assert.notEqual(retry.data.outTradeNo, first.outTradeNo);
+  assert.equal((await f.store.toolMembershipOrders.read(first.outTradeNo)).state, 'pending');
+  assert.equal(await f.store.hasToolMembership(member), false);
+  assert.deepEqual(f.acknowledged, []);
+
+  const { productId, attach } = JSON.parse(first.payment.signData);
+  const event = { MsgType: 'event', Event: 'xpay_goods_deliver_notify', OpenId: member, OutTradeNo: first.outTradeNo, Env: 0,
+    GoodsInfo: { ProductId: productId, Quantity: 1, Attach: attach, OrigPrice: 3990, ActualPrice: 3990 } };
+  assert.equal((await f.notify(event)).ErrCode, 1);
+  f.paid(first.outTradeNo);
+  assert.equal((await f.notify(event)).ErrCode, 0);
+  assert.equal(await f.store.hasToolMembership(member), true);
+});
+
 test('encrypted WeChat push validates message and app, applies one grant and preserves refunds against late delivery', async t => {
   const f = await fixture(t);
   const { data } = await f.post('create-order', { code: 'fixture-code' });
@@ -556,6 +604,7 @@ test('会员订单金额迁移保留旧订单，金额未知的退款暂停计�
 });
 
 test('server uses signed WeChat query and sends delivery acknowledgements only by trusted platform order ID', async () => {
+  let queryReply = { errcode: 0, order: { status: 0 } };
   const wechat = createWeChat({ ...config, appSecret: 'test-secret', fetchImpl: async (url, options) => {
     if (url.pathname === '/cgi-bin/stable_token') return Response.json({ access_token: 'test-access-token', expires_in: 7200 });
     const body = JSON.parse(options.body);
@@ -565,14 +614,27 @@ test('server uses signed WeChat query and sends delivery acknowledgements only b
       assert.deepEqual(body, { openid: member, env: 0, order_id: 'test-order' });
       assert.equal(url.searchParams.get('pay_sig'), createHmac('sha256', config.appKey)
         .update(url.pathname + '&' + options.body).digest('hex'));
-      return Response.json({ errcode: 0, order: { status: 0 } });
+      return Response.json(queryReply);
     }
     assert.equal(url.pathname, '/xpay/notify_provide_goods');
     assert.deepEqual(body, { wx_order_id: '微信单号', env: 0 });
     assert.equal(url.searchParams.has('pay_sig'), false);
     return new Response('');
   } });
-  assert.deepEqual(await wechat.queryVirtualPayment({ openid: member, id: 'test-order' }, config.appKey), { errcode: 0, order: { status: 0 } });
+  const query = () => wechat.queryVirtualPayment({ openid: member, id: 'test-order' }, config.appKey);
+  assert.deepEqual(await query(), queryReply);
+  for (const errmsg of ['数据不存在', '数据不存在 rid: 6928aaaa-a1b2c3d4-ffff0000']) {
+    queryReply = { errcode: 268490002, errmsg };
+    assert.deepEqual(await query(), { orderMissing: true });
+  }
+  for (const reply of [
+    { errcode: 268490002, errmsg: 'order_id格式错误' },
+    { errcode: 268490002 },
+    { errcode: 268490003, errmsg: '数据不存在' },
+  ]) {
+    queryReply = reply;
+    await assert.rejects(query, { code: 'PAYMENT_UPSTREAM' });
+  }
   assert.deepEqual(await wechat.confirmVirtualDelivery('微信单号'), {});
 });
 

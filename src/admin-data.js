@@ -119,6 +119,14 @@ function matchesSearch(values, search) {
   return !search || values.some(value => String(value ?? '').toLocaleLowerCase().includes(search));
 }
 
+function personnelCounts({ teachers, students, parents }) {
+  return {
+    teachers: teachers.filter(({ status }) => status !== 'archived').length,
+    students: students.filter(({ status }) => status !== 'archived').length,
+    parents: parents.length,
+  };
+}
+
 function organizationRecordPage(detail, kind, input) {
   const search = text(input.search, '搜索内容', 120).toLocaleLowerCase();
   if (kind === 'parents') {
@@ -324,9 +332,7 @@ function createAdminData(store, { now = Date.now, qrCode } = {}) {
         organization,
         teachers: teachers.filter(({ active }) => active).map(({ openid, name, active }) => ({ openid, name, active })),
         counts: {
-          teachers: teachers.filter(({ status }) => status !== 'archived').length,
-          students: students.filter(({ status }) => status !== 'archived').length,
-          parents: parents.length,
+          ...personnelCounts({ teachers, students, parents }),
           requests: requests.filter(({ status }) => isEnrollmentActionable(status)).length,
           unassigned: students.filter(({ active, teacherOpenid }) => active && !teacherOpenid).length,
         },
@@ -336,7 +342,7 @@ function createAdminData(store, { now = Date.now, qrCode } = {}) {
     async organizationRecords(id, kind, input) {
       if (kind === 'requests') return (await enrollmentFor(id)).listRequests({ ...input, page: input.page ?? 1 });
       const detail = await this.getOrganization(id, { loadRequests: false });
-      return organizationRecordPage(detail, kind, input);
+      return { ...organizationRecordPage(detail, kind, input), counts: personnelCounts(detail) };
     },
 
     async organizationOptions(id, kind, input) {

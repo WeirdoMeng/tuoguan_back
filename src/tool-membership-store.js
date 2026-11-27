@@ -75,7 +75,7 @@ function pageNumber(value, fallback) {
   return value;
 }
 
-function orderReport(db, input, readStudents) {
+function orderReport(db, input, { readStudents, readTeachers }) {
   const page = pageNumber(input.page, 1);
   const pageSize = Math.min(pageNumber(input.pageSize, 20), 100);
   const start = input.startDate === undefined || input.startDate === '' ? null : day(input.startDate);
@@ -105,11 +105,14 @@ function orderReport(db, input, readStudents) {
   const where = () => filters.length ? 'WHERE ' + filters.join(' AND ') : '';
   const keyword = input.keyword?.trim().toLowerCase();
   if (keyword) {
-    const buyers = db.prepare(`SELECT DISTINCT openid FROM tool_membership_orders ${where()}`).all(...params);
+    const openids = db.prepare(`SELECT DISTINCT openid FROM tool_membership_orders ${where()}`).all(...params).map(row => row.openid);
     const matchedBuyers = new Set();
-    for (const { openid, name, parent } of readStudents(buyers.map(buyer => buyer.openid))) {
+    for (const { openid, name, parent } of readStudents(openids)) {
       const namesAndPhones = [name, parent.guardianName || parent.guardian, parent.contact1, parent.contact2];
       if (namesAndPhones.some(value => value.toLowerCase().includes(keyword))) matchedBuyers.add(openid);
+    }
+    for (const { openid, name } of readTeachers(openids)) {
+      if (name.toLowerCase().includes(keyword)) matchedBuyers.add(openid);
     }
     const identifierMatches = ['id', 'wx_order_id', 'openid', 'product_id'].map(column => `instr(lower(${column}), ?) > 0`);
     filters.push(`(${identifierMatches.join(' OR ')} OR openid IN (SELECT value FROM json_each(?)))`);
@@ -145,11 +148,15 @@ function orderReport(db, input, readStudents) {
     if (order.id !== null) items.push(order);
   }
   if (items.length) {
-    const studentsByBuyer = new Map(items.map(({ openid }) => [openid, []]));
-    for (const { openid, ...student } of readStudents([...studentsByBuyer.keys()])) {
-      studentsByBuyer.get(openid).push(student);
+    const peopleByBuyer = new Map(items.map(({ openid }) => [openid, { students: [], teachers: [] }]));
+    const openids = [...peopleByBuyer.keys()];
+    for (const { openid, ...student } of readStudents(openids)) {
+      peopleByBuyer.get(openid).students.push(student);
     }
-    for (const order of items) order.students = studentsByBuyer.get(order.openid);
+    for (const { openid, ...teacher } of readTeachers(openids)) {
+      peopleByBuyer.get(openid).teachers.push(teacher);
+    }
+    for (const order of items) Object.assign(order, peopleByBuyer.get(order.openid));
   }
   return { items, total: summary.orderCount, page, pageSize, summary };
 }
@@ -242,7 +249,7 @@ function membershipGrants(db, schedule, transaction, readParents) {
   };
 }
 
-function membershipOrders(db, schedule, transaction, readStudents) {
+function membershipOrders(db, schedule, transaction, people) {
   const fields = `id, openid, product_id AS productId, price_fen AS priceFen, attach, state, wx_order_id AS wxOrderId,
     created_at AS createdAt, paid_at AS paidAt, ${confirmedPaid} AS paidFen, refunded_fen AS refundedFen`;
   const activeEntitlement = `SELECT 1 FROM tool_membership_orders WHERE openid = ? AND state IN (${entitledStates})
@@ -276,7 +283,7 @@ function membershipOrders(db, schedule, transaction, readStudents) {
     claimRewardPopup: (openid, day, limit) =>
       schedule(() => Boolean(recordRewardPopup.run(openid, day, openid, openid, limit).changes)),
     read: (id) => schedule(() => read.get(id) ?? null),
-    report: (input) => schedule(() => orderReport(db, input, readStudents)),
+    report: (input) => schedule(() => orderReport(db, input, people)),
     pendingFor: (openid) => schedule(() => userPending.all(openid)),
     due: (checkedBefore, createdAfter) => schedule(() => due.all(checkedBefore, createdAfter)),
     refundsDue: (checkedBefore) => schedule(() => refundsDue.all(checkedBefore)),

@@ -271,8 +271,13 @@ function createAdminRouter({
     success(res, await data.assignStudents(req.params.id, req.body)));
   router.get('/organizations/:id/enrollment-codes', async (req, res) =>
     success(res, { ...await data.enrollmentCodes(req.params.id), mode: qrMode }));
-  router.post('/organizations/:id/enrollment-codes/:type', json, async (req, res) =>
-    success(res, await data.configureEnrollmentCode(req.params.id, req.params.type, req.body)));
+  router.post('/organizations/:id/enrollment-codes/:type', json, async (req, res) => {
+    const version = req.body?.version || req.body?.envVersion || 'release';
+    if (req.admin.role !== 'platform' && version !== 'release') {
+      return failure(res, 403, 'FORBIDDEN', '体验版和开发版登记码仅向超级管理员开放。');
+    }
+    return success(res, await data.configureEnrollmentCode(req.params.id, req.params.type, req.body));
+  });
   router.patch('/organizations/:id/enrollment-requests/:request', json, async (req, res) =>
     success(res, await data.resolveEnrollmentRequest(req.params.id, req.params.request, req.body)));
   router.delete(studentPath + '/:student/parents/:parent', async (req, res) =>
