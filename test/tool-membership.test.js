@@ -15,6 +15,8 @@ const { openStore } = require('../src/store');
 const { createToolMembership, reconciliationInterval } = require('../src/tool-membership');
 const { createToolMembershipSettings } = require('../src/tool-membership-settings');
 const { createWeChat } = require('../src/wechat');
+const { createAdminRouter } = require('../src/admin-http');
+const { hashAdminPassword } = require('../src/admin-auth');
 
 const config = {
   appId: 'wx1234567890abcdef',
@@ -56,7 +58,7 @@ function readReply({ Encrypt, MsgSignature, TimeStamp, Nonce }, credentials) {
   return JSON.parse(packet.subarray(20, end));
 }
 
-async function fixture(t, enabled = true, readConfig, { filename = ':memory:' } = {}) {
+async function fixture(t, enabled = true, readConfig, { filename = ':memory:', withAdmin = false } = {}) {
   const store = openStore({ filename });
   const tokens = Object.fromEntries(await Promise.all([member, another].map(async (openid) => [openid, (await store.createSession(openid)).token])));
   const platform = new Map();
@@ -83,7 +85,12 @@ async function fixture(t, enabled = true, readConfig, { filename = ':memory:' } 
   const membershipConfig = enabled ? config : {};
   const toolMembership = createToolMembership({ store, wechat, config: membershipConfig, readConfig, now,
     onError: (error) => errors.push(error.code) });
-  const server = createHttpApp({ store, wechat, membershipConfig, readMembershipConfig: readConfig, toolMembership, now,
+  const adminLogin = { username: 'fixture-admin', password: 'fixture-admin-password' };
+  const adminRouter = withAdmin ? createAdminRouter({
+    store, username: adminLogin.username, passwordHash: await hashAdminPassword(adminLogin.password),
+    toolMembership, origins: [], secure: false, now,
+  }) : undefined;
+  const server = createHttpApp({ store, wechat, membershipConfig, readMembershipConfig: readConfig, toolMembership, adminRouter, now,
     onError: (error) => errors.push(error.code) }).listen(0, '127.0.0.1');
   await once(server, 'listening');
   let closing;
@@ -120,7 +127,7 @@ async function fixture(t, enabled = true, readConfig, { filename = ':memory:' } 
     return { http: response.status, ...(response.ok && readReply(await response.json(), credentials)) };
   }
 
-  return { post, action, paid, notify, toolMembership, acknowledged, queriedKeys, errors, origin, clientTime, store, close,
+  return { post, action, paid, notify, toolMembership, acknowledged, queriedKeys, errors, origin, clientTime, store, close, adminLogin,
     setTime: at => { time = at; },
     advance: () => { time += reconciliationInterval; },
     suspendWeChat: (value) => { weChatAvailable = !value; },
@@ -457,6 +464,38 @@ test('encrypted WeChat push validates message and app, applies one grant and pre
   f.paid(outTradeNo);
   assert.equal((await f.notify(event)).ErrCode, 0);
   assert.deepEqual((await f.post('confirm-order', { outTradeNo })).data, { lifetimeMember: false, status: 'refunded' });
+});
+
+test('已开通订单可定时补查漏收退款并手动同步累计退款金额', async t => {
+  const f = await fixture(t, true, undefined, { withAdmin: true });
+  const { data: { outTradeNo } } = await f.post('create-order', { code: 'fixture-code' });
+  f.paid(outTradeNo);
+  assert.equal((await f.post('confirm-order', { outTradeNo })).data.lifetimeMember, true);
+  f.paid(outTradeNo, { status: 8, left_fee: 2990 });
+  const initialQueries = f.queriedKeys.length;
+  f.advance();
+  await f.toolMembership.reconcilePending();
+  assert.equal(f.queriedKeys.length, initialQueries);
+  f.setTime(Date.UTC(2026, 10, 27));
+  await f.toolMembership.reconcilePending();
+  assert.equal((await f.post('status')).data.lifetimeMember, false);
+  assert.equal((await f.store.toolMembershipOrders.report({ keyword: outTradeNo })).summary.netFen, 2990);
+  f.paid(outTradeNo, { status: 5, left_fee: 0 });
+  const adminApi = (path, headers, body) => fetch(f.origin + '/admin-api' + path, { method: 'POST', headers, body });
+  const syncPath = `/tool-membership/orders/${outTradeNo}/sync`;
+  assert.equal((await adminApi(syncPath)).status, 401);
+  const login = await adminApi('/session', { 'content-type': 'application/json' }, JSON.stringify(f.adminLogin));
+  assert.equal(login.status, 200);
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  const sync = await adminApi(syncPath, { cookie });
+  assert.deepEqual(await sync.json(), { ok: true, data: { status: 'refunded' } });
+  const { items, summary } = await f.store.toolMembershipOrders.report({ keyword: outTradeNo });
+  assert.equal(items[0].refundedFen, 3990);
+  assert.equal(summary.netFen, 0);
+  assert.equal(f.acknowledged.length, 1);
+  f.setTime(Date.UTC(2026, 10, 28));
+  await f.toolMembership.reconcilePending();
+  assert.equal(f.queriedKeys.length, initialQueries + 2);
 });
 
 test('查单保存实际付款时间及累计部分退款，旧退款消息不会减少已核对金额', async t => {

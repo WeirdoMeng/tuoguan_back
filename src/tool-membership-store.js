@@ -246,6 +246,10 @@ function membershipOrders(db, schedule, transaction, readStudents) {
   const due = db.prepare(`SELECT ${fields} FROM tool_membership_orders
     WHERE checked_at <= ? AND (state = 'awaiting_ack' OR (state = 'pending' AND created_at >= ?))
     ORDER BY checked_at, created_at LIMIT 10`);
+  const refundsDue = db.prepare(`SELECT ${fields} FROM tool_membership_orders
+    WHERE checked_at <= ? AND (state = 'delivered' OR (state = 'refunded'
+      AND (refunded_fen IS NULL OR refunded_fen < COALESCE(paid_fen, price_fen))))
+    ORDER BY checked_at, created_at, id LIMIT 10`);
   const insert = db.prepare(`INSERT INTO tool_membership_orders (id, openid, product_id, price_fen, attach, state, created_at)
     VALUES (?, ?, ?, ?, ?, 'pending', ?)`);
   const platform = db.prepare('SELECT id FROM tool_membership_orders WHERE wx_order_id = ?');
@@ -267,6 +271,7 @@ function membershipOrders(db, schedule, transaction, readStudents) {
     report: (input) => schedule(() => orderReport(db, input, readStudents)),
     pendingFor: (openid) => schedule(() => userPending.all(openid)),
     due: (checkedBefore, createdAfter) => schedule(() => due.all(checkedBefore, createdAfter)),
+    refundsDue: (checkedBefore) => schedule(() => refundsDue.all(checkedBefore)),
     markChecked: (id, now) => schedule(() => checked.run(now, id)),
     create: ({ id, openid, productId, priceFen, attach, createdAt }) => schedule(() => transaction(() => {
       if (hasActive(openid)) return false;

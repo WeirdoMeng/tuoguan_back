@@ -113,6 +113,26 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
     });
   }
 
+  function withOwnAssignment(actor, input, operation) {
+    if (actor.role !== 'parent') fail('FORBIDDEN', '仅提交作业的家长可以修改或撤回');
+    return db.runTransaction(async (tx) => {
+      const current = await actorFor(tx, actor.openid);
+      if (current.role !== 'parent') fail('NOT_BOUND', '家长绑定已变更，请重新打开小程序');
+      const student = await scopedStudent(tx, current, input.studentId);
+      const id = documentId(input.assignmentId);
+      const assignment = await getDocument(tx, collections.assignments, id);
+      if (!assignment || assignment.studentId !== student._id || assignment.authorOpenid !== current.openid) {
+        fail('NOT_FOUND', '没有找到本人提交的作业');
+      }
+      return operation(tx, current, assignment);
+    });
+  }
+
+  function requireAssignmentRevision(assignment, revision) {
+    if (!Number.isSafeInteger(revision) || revision < 0) fail('INVALID_INPUT', '作业版本无效');
+    if ((assignment.revision ?? 0) !== revision) fail('CONFLICT', '作业已更新，请刷新后重试');
+  }
+
   const handlers = {
     getSession: session,
 
@@ -207,7 +227,9 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
     getDay: async (actor, input) => {
       member(actor);
       const student = await scopedStudent(db, actor, input.studentId);
-      return homework.getDay(db, studentDetails(actor, student), input, { openid: actor.openid });
+      return homework.getDay(db, studentDetails(actor, student), input, {
+        openid: actor.openid, canEditAssignments: actor.role === 'parent',
+      });
     },
 
     listAssignmentDates: async (actor, input) => {
@@ -238,6 +260,31 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
         return { id };
       });
     },
+
+    updateAssignment: (actor, input) => withOwnAssignment(actor, input, async (tx, current, assignment) => {
+      if (assignment.archivedAt != null) fail('NOT_FOUND', '作业已撤回');
+      const date = day(input.date);
+      const note = text(input.note, '作业说明', 2000);
+      const ids = assetIds(input.assetIds);
+      if (!note && !ids.length) fail('INVALID_INPUT', '请填写作业说明或添加照片');
+      if (date === assignment.date && note === assignment.note && JSON.stringify(ids) === JSON.stringify(assignment.assetIds)) {
+        return { id: assignment._id, date };
+      }
+      requireAssignmentRevision(assignment, input.revision);
+      await media.claim(tx, current, ids, 'assignment', assignment._id);
+      await updateDocument(tx, collections.assignments, assignment._id, {
+        date, note, assetIds: ids, updatedAt: now(), revision: input.revision + 1,
+      });
+      return { id: assignment._id, date };
+    }),
+
+    withdrawAssignment: (actor, input) => withOwnAssignment(actor, input, async (tx, _current, assignment) => {
+      if (assignment.archivedAt == null) {
+        requireAssignmentRevision(assignment, input.revision);
+        await updateDocument(tx, collections.assignments, assignment._id, { archivedAt: now() });
+      }
+      return { id: assignment._id };
+    }),
 
     saveFeedback: async (actor, input) => {
       staff(actor);
@@ -381,7 +428,7 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
             weeklyMenu: collections.weeklyMenus,
           }[photo.linkType];
           const record = collection && await getDocument(tx, collection, photo.linkId);
-          if (!record || (photo.linkType === 'post' && record.archivedAt != null)
+          if (!record || record.archivedAt != null
               || !Array.isArray(record.assetIds) || !record.assetIds.includes(id)) {
             fail('NOT_FOUND', '照片不存在');
           }

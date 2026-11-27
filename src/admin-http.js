@@ -12,7 +12,7 @@ const { createMealExpenseRouter } = require('./admin-meal-expenses');
 const { createAdminStoryRouter } = require('./story-http');
 const { createAdminTools, maxToolIconBytes } = require('./tools');
 const { personnelMenuKey, financeMenuKey, mealsMenuKey } = require('./admin-menus');
-const { BusinessError } = require('./validation');
+const { BusinessError, fail } = require('./validation');
 const { pageItems, requestsPage } = require('./pagination');
 
 const cookieName = 'tuoguan_admin_session';
@@ -23,6 +23,7 @@ const statuses = {
   IMAGE_TOO_LARGE: 413, UNAUTHENTICATED: 401, RATE_LIMITED: 429,
   STORY_MEDIA_TOO_LARGE: 413,
   PHOTO_SOLVING_STORAGE: 500, TOOL_MEMBERSHIP_STORAGE: 500,
+  PAYMENT_UNAVAILABLE: 503, PAYMENT_UPSTREAM: 502, PAYMENT_ORDER_MISMATCH: 409,
 };
 
 function tokenFrom(req) {
@@ -40,7 +41,7 @@ function failure(res, status, code, message) {
 
 function createAdminRouter({
   store, username, passwordHash, secure, origins, qrCode, qrMode = 'wechat', mediaStorage, photoSolvingSettings,
-  toolMembershipSettings, now = Date.now,
+  toolMembershipSettings, toolMembership, now = Date.now,
 }) {
   const router = express.Router();
   const allowedOrigins = new Set(origins);
@@ -105,6 +106,10 @@ function createAdminRouter({
   }
   router.get('/tool-membership/orders', platformOnly, async (req, res) =>
     success(res, await store.toolMembershipOrders.report(req.query)));
+  router.post('/tool-membership/orders/:id/sync', platformOnly, async (req, res) => {
+    if (!toolMembership) fail('PAYMENT_UNAVAILABLE', '当前环境无法向微信查单。');
+    return success(res, await toolMembership.syncOrder(req.params.id));
+  });
   const membershipGrantsPath = '/tool-membership/grants';
   router.use(membershipGrantsPath, platformOnly);
   router.get(membershipGrantsPath + '/parents', async (req, res) =>

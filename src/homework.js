@@ -11,7 +11,7 @@ function feedbackId(studentId, date) {
 function createHomework({ media, now = Date.now }) {
   async function getDay(reader, student, input, photoContext) {
     const date = day(input.date);
-    const query = reader.collection(collections.assignments).where({ studentId: student.id, date })
+    const query = reader.collection(collections.assignments).where({ studentId: student.id, date, archivedAt: null })
       .orderBy('createdAt', 'asc').orderBy('_id', 'asc');
     const mode = input.section;
     let rows = [];
@@ -20,7 +20,7 @@ function createHomework({ media, now = Date.now }) {
       hasAssignments = Boolean((await query.limit(1).get()).data.length);
     } else if (input.assignmentId !== undefined) {
       const selected = await getDocument(reader, collections.assignments, documentId(input.assignmentId));
-      if (selected?.studentId === student.id && selected.date === date) rows = [selected];
+      if (selected?.studentId === student.id && selected.date === date && selected.archivedAt == null) rows = [selected];
     } else if (mode !== 'feedback') {
       rows = await collectRecords(query);
     }
@@ -37,6 +37,8 @@ function createHomework({ media, now = Date.now }) {
       ...(mode === 'summary' ? { hasAssignments } : {}),
       assignments: assignments.map((item, index) => ({
         id: item._id, note: item.note, images: images[index], createdAt: item.createdAt,
+        ...(photoContext.canEditAssignments && item.authorOpenid === photoContext.openid
+          ? { canEdit: true, revision: item.revision ?? 0 } : {}),
       })),
       feedback: completion ? {
         status: completion.status, note: completion.note, images: images[assignments.length], updatedAt: completion.updatedAt,
@@ -52,9 +54,12 @@ function createHomework({ media, now = Date.now }) {
       fail('INVALID_DATE', '请选择最多 42 天的作业日期范围。');
     }
     const { command } = reader;
-    const range = command.and([{ studentId }, { date: command.gte(start) }, { date: command.lte(end) }]);
-    const [assignments, feedback] = await Promise.all([collections.assignments, collections.days].map(collection =>
-      collectRecords(reader.collection(collection).where(range).orderBy('date', 'asc').orderBy('_id', 'asc'))));
+    const range = [{ studentId }, { date: command.gte(start) }, { date: command.lte(end) }];
+    const readDates = (collection, filters) => collectRecords(reader.collection(collection)
+      .where(command.and(filters)).orderBy('date', 'asc').orderBy('_id', 'asc'));
+    const [assignments, feedback] = await Promise.all([
+      readDates(collections.assignments, [...range, { archivedAt: null }]), readDates(collections.days, range),
+    ]);
     const feedbackDates = [...new Set(feedback.map(({ date }) => date))];
     const dates = [...new Set([...assignments.map(({ date }) => date), ...feedbackDates])].sort();
     return { dates, feedbackDates };

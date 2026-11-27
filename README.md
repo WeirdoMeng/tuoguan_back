@@ -78,6 +78,8 @@ location / {
 
 超级管理员可在「会员订单」按下单日期、状态和订单标识查询实用工具会员订单。日期按北京时间，Web 以元显示金额，汇总覆盖筛选后的全部订单。实付时间和累计退款来自微信查单。早期已支付订单使用当时已核验的价格，早期退款单缺失的金额会标记为待核对。筛选结果中含有退款金额待核对的订单时，订单净额留空。 [微信虚拟支付查单](https://developers.weixin.qq.com/miniprogram/dev/server/API/VirtualPayment/api_query_order.html)
 
+服务端分批复查超过 24 小时未核对的已开通和退款金额待核对订单。超级管理员可在订单行点「同步微信状态」立即查单。查到退款后同步更新该订单的会员权益和汇总金额。
+
 订单列表按下单微信账号显示当前有效绑定的学生姓名、所属机构和下单家长的绑定资料。家长跨机构绑定或绑定多个学生时逐一列出，每个学生对应自己的家长关系。解绑或停用后会从历史订单的关联学生中同步移除。
 
 [微信个人主体虚拟支付](https://developers.weixin.qq.com/miniprogram/dev/platform-capabilities/business-capabilities/virtual-payment/person) · [消息推送](https://developers.weixin.qq.com/miniprogram/dev/framework/server-ability/message-push.html)
@@ -108,7 +110,7 @@ TextIn 返回 `40102` 时，核对工作台提供的 App ID 与 Secret Code。�
 
 超级管理员在网页后台「实用工具 → 语音故事 → 故事管理」维护平台故事库。已上架的故事按实用工具总开关、分类和工具的家长端与教师端可见配置开放。故事包含标题、封面、整篇 MP3、可选简介和展示顺序，媒体文件随 SQLite 数据目录备份。
 
-批量导入可在网页选择素材包目录，也可在后端运行下列命令。素材包需要 `story.json` 和 `media/`。清单项从 `modules` 读取，封面取 `coverImage`，整篇音频取 `audioUrl` 或 `media/<故事标识>-full.mp3`。相同故事标识会跳过，已有标题、排序、媒体和上架状态保留。
+批量导入可在网页选择素材包目录，也可在后端运行下列命令。素材包需要 `story.json` 和 `media/`。清单项从 `modules` 读取，封面取 `coverImage`，整篇音频取 `audioUrl` 或 `media/<故事标识>-full.mp3`。同一故事库内的重复标识会跳过，已有标题、排序、媒体和上架状态保留。
 
 ```bash
 npm run stories:import -- /path/to/故事素材包 --dry-run

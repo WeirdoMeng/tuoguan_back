@@ -75,7 +75,7 @@ function createAdminHomework({ store, mediaStorage, now = Date.now }) {
         if (photo.linkId) {
           const collection = { assignment: collections.assignments, feedback: collections.days }[photo.linkType];
           const record = collection && await getDocument(tx, collection, photo.linkId);
-          if (record?.studentId !== student._id || record.date !== date
+          if (record?.studentId !== student._id || record.date !== date || record.archivedAt != null
               || !Array.isArray(record.assetIds) || !record.assetIds.includes(id)) {
             fail('NOT_FOUND', '照片不存在');
           }

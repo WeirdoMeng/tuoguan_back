@@ -23,6 +23,22 @@ const storyAdEnabledColumn = 'ad_enabled INTEGER NOT NULL DEFAULT 0 CHECK (ad_en
 const storyAdProbabilityColumn = 'ad_probability INTEGER NOT NULL DEFAULT 0 CHECK (ad_probability BETWEEN 0 AND 100)';
 const storyToolColumn = `tool_key TEXT NOT NULL DEFAULT '${storyToolKey}' CHECK (tool_key IN ('${storyToolKey}', '${idiomStoryToolKey}'))`;
 const storyTranscriptColumn = "transcript TEXT NOT NULL DEFAULT ''";
+const storyTableDefinition = `(
+    id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    sort_order INTEGER NOT NULL CHECK (sort_order BETWEEN 0 AND 999999),
+    published INTEGER NOT NULL CHECK (published IN (0, 1)),
+    cover_id TEXT NOT NULL UNIQUE,
+    cover_mime TEXT NOT NULL CHECK (cover_mime IN ('image/png', 'image/jpeg', 'image/webp')),
+    audio_id TEXT NOT NULL UNIQUE,
+    ${storyAdEnabledColumn},
+    ${storyAdProbabilityColumn},
+    ${storyToolColumn},
+    ${storyTranscriptColumn},
+    revision INTEGER NOT NULL,
+    PRIMARY KEY (tool_key, id)
+  ) STRICT`;
 const photoToolUsageSchema = (name) => `
   CREATE TABLE IF NOT EXISTS ${name}_usage (
     openid TEXT PRIMARY KEY NOT NULL,
@@ -67,6 +83,7 @@ const collections = new Map([
     studentId: "json_extract(body, '$.studentId')",
     date: "json_extract(body, '$.date')",
     createdAt: "json_extract(body, '$.createdAt')",
+    archivedAt: "json_extract(body, '$.archivedAt')",
   }],
   ['mmw_posts', {
     type: "json_extract(body, '$.type')",
@@ -143,22 +160,7 @@ const schema = `
     mime TEXT NOT NULL CHECK (mime IN ('image/png', 'image/jpeg', 'image/webp'))
   ) STRICT;
 
-  CREATE TABLE IF NOT EXISTS platform_stories (
-    id TEXT PRIMARY KEY NOT NULL,
-    title TEXT NOT NULL,
-    description TEXT NOT NULL,
-    sort_order INTEGER NOT NULL CHECK (sort_order BETWEEN 0 AND 999999),
-    published INTEGER NOT NULL CHECK (published IN (0, 1)),
-    cover_id TEXT NOT NULL UNIQUE,
-    cover_mime TEXT NOT NULL CHECK (cover_mime IN ('image/png', 'image/jpeg', 'image/webp')),
-    audio_id TEXT NOT NULL UNIQUE,
-    ${storyAdEnabledColumn},
-    ${storyAdProbabilityColumn},
-    ${storyToolColumn},
-    ${storyTranscriptColumn},
-    revision INTEGER NOT NULL
-  ) STRICT;
-  CREATE INDEX IF NOT EXISTS stories_display_order ON platform_stories (sort_order, id);
+  CREATE TABLE IF NOT EXISTS platform_stories ${storyTableDefinition};
 
   CREATE TABLE IF NOT EXISTS documents (
     organization_id TEXT NOT NULL REFERENCES organizations(id),
@@ -297,19 +299,30 @@ function migrateAdminMenuKeys(connection) {
   }
 }
 
-function migrateStoryFields(connection) {
-  const columns = {
+function migrateStories(connection) {
+  const columnDefinitions = {
     ad_enabled: storyAdEnabledColumn, ad_probability: storyAdProbabilityColumn,
     tool_key: storyToolColumn, transcript: storyTranscriptColumn,
   };
-  function missing() {
-    const existing = new Set(connection.prepare('PRAGMA table_info(platform_stories)').all().map(({ name }) => name));
-    return Object.keys(columns).filter(name => !existing.has(name));
-  }
-  if (!missing().length) return;
+  const columns = () => connection.prepare('PRAGMA table_info(platform_stories)').all();
+  const hasScopedIds = schema => schema.some(({ name, pk }) => name === 'tool_key' && pk > 0);
+  if (hasScopedIds(columns())) return;
   connection.exec('BEGIN IMMEDIATE');
   try {
-    for (const name of missing()) connection.exec(`ALTER TABLE platform_stories ADD COLUMN ${columns[name]}`);
+    const current = columns();
+    if (!hasScopedIds(current)) {
+      const existing = new Set(current.map(({ name }) => name));
+      for (const [name, definition] of Object.entries(columnDefinitions)) {
+        if (!existing.has(name)) connection.exec(`ALTER TABLE platform_stories ADD COLUMN ${definition}`);
+      }
+      const fields = 'id, title, description, sort_order, published, cover_id, cover_mime, audio_id, ad_enabled, ad_probability, tool_key, transcript, revision';
+      connection.exec(`
+        CREATE TABLE platform_stories_by_tool ${storyTableDefinition};
+        INSERT INTO platform_stories_by_tool (${fields}) SELECT ${fields} FROM platform_stories;
+        DROP TABLE platform_stories;
+        ALTER TABLE platform_stories_by_tool RENAME TO platform_stories;
+      `);
+    }
     connection.exec('COMMIT');
   } catch (error) {
     connection.exec('ROLLBACK');
@@ -655,7 +668,7 @@ function openStore({ filename, now = Date.now }) {
     migratePublicToolSubmissions(connection);
     migrateOrganizations(connection);
     migrateAdminMenuKeys(connection);
-    migrateStoryFields(connection);
+    migrateStories(connection);
     migrateMembershipOrderAmounts(connection);
     connection.exec('CREATE INDEX IF NOT EXISTS stories_by_tool ON platform_stories (tool_key, sort_order, id)');
     migrateMembership(connection, now);
@@ -855,7 +868,7 @@ function openStore({ filename, now = Date.now }) {
   const insertStory = connection.prepare(`
     INSERT INTO platform_stories (id, tool_key, title, description, transcript, sort_order, published, cover_id, cover_mime, audio_id,
       ad_enabled, ad_probability, revision)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0) ON CONFLICT (id) DO NOTHING RETURNING ${storyFields}
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0) ON CONFLICT (tool_key, id) DO NOTHING RETURNING ${storyFields}
   `);
   const updateStory = connection.prepare(`
     UPDATE platform_stories SET title = ?, description = ?, transcript = ?, sort_order = ?, published = ?, cover_id = ?, cover_mime = ?,

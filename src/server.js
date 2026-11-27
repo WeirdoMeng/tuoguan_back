@@ -28,6 +28,11 @@ async function main() {
     publicOrigin: config.publicOrigin,
     secret: config.ticketKey,
   });
+  function onError(error) {
+    const code = typeof error?.code === 'string' && /^[A-Z0-9_]{1,70}$/.test(error.code) ? error.code : 'INTERNAL';
+    console.error('请求处理失败', code);
+  }
+  const toolMembership = createToolMembership({ store, wechat, readConfig: toolMembershipSettings.read, onError });
   const adminRouter = environment.ADMIN_USERNAME || environment.ADMIN_PASSWORD_HASH
     ? createAdminRouter({
       store,
@@ -37,16 +42,12 @@ async function main() {
       mediaStorage,
       photoSolvingSettings,
       toolMembershipSettings,
+      toolMembership,
       secure: config.publicOrigin.startsWith('https:'),
       origins: [config.publicOrigin],
     })
     : undefined;
   const adminWebDirectory = environment.ADMIN_WEB_DIR ? path.resolve(environment.ADMIN_WEB_DIR) : undefined;
-  function onError(error) {
-    const code = typeof error?.code === 'string' && /^[A-Z0-9_]{1,70}$/.test(error.code) ? error.code : 'INTERNAL';
-    console.error('请求处理失败', code);
-  }
-  const toolMembership = createToolMembership({ store, wechat, readConfig: toolMembershipSettings.read, onError });
   const app = createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirectory, photoSolving,
     readMembershipConfig: toolMembershipSettings.read, toolMembership, onError });
   const server = app.listen(config.port, config.host, () => {

@@ -9,7 +9,10 @@ const { createMealExpenseRouter } = require('./admin-meal-expenses');
 const { createMiniStoryRouter } = require('./story-http');
 const { BusinessError } = require('./validation');
 const { requestsPage, pageItems } = require('./pagination');
-const { parsePdfPreviewInput, renderPdfPreview, PdfPreviewError, pdfPreviewRequestLimit } = require('./pdf-preview');
+const {
+  parsePdfPreviewInput, parseHandwritingPdfPreviewUpload, renderPdfPreview, PdfPreviewError,
+  pdfPreviewRequestLimit, handwritingPdfPreviewBytesLimit,
+} = require('./pdf-preview');
 const { maxPhotoSolvingImageBytes } = require('./photo-solving');
 const { handwritingEraseKey } = require('./tools');
 const { createToolAccess, checkToolOrganization, publicToolAudience } = require('./tool-access');
@@ -118,6 +121,10 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
   });
   const toolAccess = createToolAccess({ store, mediaStorage, now });
   const parsePdfPreviewJson = express.json({ limit: pdfPreviewRequestLimit });
+  const uploadHandwritingPdfPreview = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: handwritingPdfPreviewBytesLimit + 1, files: 1, fields: 2, fieldSize: 64, parts: 4 },
+  }).single('pdf');
   const limitEnrollments = limitAttempts({ limit: 12, windowMs: 60000, now, identify: (req) => req.auth.openid });
   const limitPdfPreviews = limitAttempts({ limit: 60, windowMs: 60000, now, identify: (req) => req.auth.openid });
   const uploadFile = multer({
@@ -370,9 +377,22 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
     }
   }
 
-  app.post('/api/v1/tools/pdf-preview', requireAuth, checkToolHeader, limitPdfPreviews, parsePdfPreviewJson, async (req, res) => {
+  function receivePdfPreview(req, res, next) {
+    if (!req.is('multipart/form-data')) return parsePdfPreviewJson(req, res, next);
+    return uploadHandwritingPdfPreview(req, res, (error) => {
+      if (error?.code === 'LIMIT_FILE_SIZE') {
+        const failure = new PdfPreviewError('INPUT_TOO_LARGE');
+        return reject(res, failure.status, { code: failure.code, message: failure.message });
+      }
+      return next(error);
+    });
+  }
+
+  app.post('/api/v1/tools/pdf-preview', requireAuth, checkToolHeader, limitPdfPreviews, receivePdfPreview, async (req, res) => {
     try {
-      const { categoryId, toolKey, pdf, page } = parsePdfPreviewInput(req.body);
+      const { categoryId, toolKey, pdf, page } = req.is('multipart/form-data')
+        ? parseHandwritingPdfPreviewUpload(req.body, req.file?.buffer)
+        : parsePdfPreviewInput(req.body);
       const { tool } = await toolAccess.toolView(req.auth, req.get('x-organization-id'), categoryId, toolKey);
       if (!tool) return reject(res, 403, { code: 'FORBIDDEN', message: '当前工具不可用。' });
       return success(res, await renderPdfPreview(pdf, page));

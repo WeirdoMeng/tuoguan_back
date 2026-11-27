@@ -4,6 +4,7 @@ const { join } = require('node:path');
 const { Worker } = require('node:worker_threads');
 
 const pdfBytesLimit = 1536 * 1024;
+const handwritingPdfPreviewBytesLimit = 10 * 1024 * 1024;
 const pdfPreviewRequestLimit = 2100 * 1024;
 const pdfPreviewPageLimit = 100;
 const timeoutMs = 12000;
@@ -33,19 +34,38 @@ class PdfPreviewError extends Error {
   }
 }
 
-function parsePdfPreviewInput(input) {
-  const { categoryId, toolKey, pdfBase64, page } = input ?? {};
+function validatePdfPreviewFields(categoryId, toolKey, page) {
   if (typeof categoryId !== 'string' || !idPattern.test(categoryId) || !toolKeys.has(toolKey) ||
-      !Number.isSafeInteger(page) || page < 1 || page > pdfPreviewPageLimit || typeof pdfBase64 !== 'string') {
+      !Number.isSafeInteger(page) || page < 1 || page > pdfPreviewPageLimit) {
     throw new PdfPreviewError('INVALID_INPUT');
   }
+}
+
+function validatePdfBytes(pdf, byteLimit) {
+  if (!Buffer.isBuffer(pdf) || !pdf.length) throw new PdfPreviewError('INVALID_INPUT');
+  if (pdf.length > byteLimit) throw new PdfPreviewError('INPUT_TOO_LARGE');
+  if (pdf.subarray(0, 5).toString('ascii') !== '%PDF-') throw new PdfPreviewError('PDF_PREVIEW_INVALID');
+}
+
+function parsePdfPreviewInput(input) {
+  const { categoryId, toolKey, pdfBase64, page } = input ?? {};
+  validatePdfPreviewFields(categoryId, toolKey, page);
+  if (typeof pdfBase64 !== 'string') throw new PdfPreviewError('INVALID_INPUT');
   if (pdfBase64.length > Math.ceil(pdfBytesLimit / 3) * 4) throw new PdfPreviewError('INPUT_TOO_LARGE');
   if (!pdfBase64 || pdfBase64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(pdfBase64)) {
     throw new PdfPreviewError('INVALID_INPUT');
   }
   const pdf = Buffer.from(pdfBase64, 'base64');
-  if (pdf.length > pdfBytesLimit) throw new PdfPreviewError('INPUT_TOO_LARGE');
-  if (pdf.subarray(0, 5).toString('ascii') !== '%PDF-') throw new PdfPreviewError('PDF_PREVIEW_INVALID');
+  validatePdfBytes(pdf, pdfBytesLimit);
+  return { categoryId, toolKey, pdf, page };
+}
+
+function parseHandwritingPdfPreviewUpload(input, pdf) {
+  const { categoryId, page: pageField } = input ?? {};
+  const page = typeof pageField === 'string' && /^\d{1,3}$/.test(pageField) ? Number(pageField) : NaN;
+  const toolKey = 'handwriting-erase';
+  validatePdfPreviewFields(categoryId, toolKey, page);
+  validatePdfBytes(pdf, handwritingPdfPreviewBytesLimit);
   return { categoryId, toolKey, pdf, page };
 }
 
@@ -80,4 +100,7 @@ async function renderPdfPreview(pdf, page) {
   }
 }
 
-module.exports = { parsePdfPreviewInput, renderPdfPreview, PdfPreviewError, pdfPreviewRequestLimit };
+module.exports = {
+  parsePdfPreviewInput, parseHandwritingPdfPreviewUpload, renderPdfPreview, PdfPreviewError,
+  pdfPreviewRequestLimit, handwritingPdfPreviewBytesLimit,
+};

@@ -2,7 +2,7 @@
 
 const { collections, collectRecords, getDocument, newId, setDocument, updateDocument } = require('./business-database');
 const {
-  contacts, createEnrollment, isActiveTeacher, isTeacherDraft, listLinksForStudent, newTeacherDraftId,
+  contacts, createEnrollment, isActiveTeacher, isEnrollmentActionable, isTeacherDraft, listLinksForStudent, newTeacherDraftId,
 } = require('./enrollment');
 const { documentId, fail, parentFields, phone, studentFields, text } = require('./validation');
 const { pageItems } = require('./pagination');
@@ -312,7 +312,7 @@ function createAdminData(store, { now = Date.now, qrCode } = {}) {
           teachers: teachers.filter(({ status }) => status !== 'archived').length,
           students: students.filter(({ status }) => status !== 'archived').length,
           parents: parents.length,
-          requests: requests.filter(({ status }) => status === 'pending').length,
+          requests: requests.filter(({ status }) => isEnrollmentActionable(status)).length,
           unassigned: students.filter(({ active, teacherOpenid }) => active && !teacherOpenid).length,
         },
       };

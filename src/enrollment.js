@@ -32,6 +32,10 @@ function canReviewEnrollment(account) {
   return isActiveTeacher(account) && account.canReviewEnrollment === true;
 }
 
+function isEnrollmentActionable(status) {
+  return status === 'pending' || status === 'approved';
+}
+
 function canManageFinance(account) {
   return isActiveTeacher(account) && account.canManageFinance === true;
 }
@@ -413,7 +417,7 @@ function createEnrollment({ db, organization, qrCode, now = Date.now }) {
       id: request._id, type: request.type, status: request.status, openid: request.openid,
       createdAt: request.createdAt, updatedAt: request.updatedAt, studentId: request.studentId || '',
       ...(request.type === 'teacher' ? { teacher: request.teacher } : { student: request.student, parent: request.parent }),
-      candidates: request.type === 'parent' && ['pending', 'approved'].includes(request.status)
+      candidates: request.type === 'parent' && isEnrollmentActionable(request.status)
         ? students.filter((student) => student.active && (student._id === request.studentId
           || possibleChild(student, request.student, request.parent)))
           .map((student) => ({ ...studentSummary(student), school: student.school, age: student.age })) : [],
@@ -421,15 +425,24 @@ function createEnrollment({ db, organization, qrCode, now = Date.now }) {
   }
 
   async function listRequests(input = {}, reader = db) {
+    const status = input.status ?? 'all';
+    if (!['all', 'pending', 'handled'].includes(status)) fail('INVALID_INPUT', '请选择有效的审核状态。');
     const requests = await collectRecords(reader.collection(collections.enrollmentRequests)
       .orderBy('createdAt', 'desc').orderBy('_id', 'asc'));
-    const result = requestsPage(input) ? pageItems(requests, input) : { items: requests };
+    const pending = requests.filter((request) => isEnrollmentActionable(request.status));
+    const handled = requests.filter((request) => !isEnrollmentActionable(request.status));
+    const filtered = status === 'all' ? pending.concat(handled) : status === 'pending' ? pending : handled;
+    const result = requestsPage(input) ? pageItems(filtered, input) : { items: filtered };
     const needStudents = input.includeCandidates !== false && result.items.some(({ type, status }) =>
-      type === 'parent' && (status === 'pending' || status === 'approved'));
+      type === 'parent' && isEnrollmentActionable(status));
     const students = needStudents
       ? await collectRecords(reader.collection(collections.students).where({ active: true }))
       : [];
-    return { ...result, items: result.items.map((request) => adminRequest(request, students)) };
+    return {
+      ...result,
+      items: result.items.map((request) => adminRequest(request, students)),
+      statusCounts: { all: requests.length, pending: pending.length, handled: handled.length },
+    };
   }
 
   async function activateTeacher(tx, request, account, draftId) {
@@ -463,7 +476,7 @@ function createEnrollment({ db, organization, qrCode, now = Date.now }) {
       const decision = input?.decision;
       if (!['approve', 'reject', 'new'].includes(decision)) fail('INVALID_INPUT', '请选择审核结果。');
       const request = await scopedRequest(tx, requestId);
-      if (!['pending', 'approved'].includes(request.status)) fail('CONFLICT', '这条申请已经处理。');
+      if (!isEnrollmentActionable(request.status)) fail('CONFLICT', '这条申请已经处理。');
       if (decision === 'reject') {
         const result = newRequest(request, 'rejected', { studentId: '' });
         await setDocument(tx, collections.enrollmentRequests, request._id, result);
@@ -524,5 +537,5 @@ function createEnrollment({ db, organization, qrCode, now = Date.now }) {
 
 module.exports = {
   createEnrollment, contacts, isActiveTeacher, isTeacherDraft, newTeacherDraftId, canReviewEnrollment, canManageFinance, canManageMealExpenses,
-  linkedChildren, listLinksForStudent, parentLinkId,
+  linkedChildren, listLinksForStudent, parentLinkId, isEnrollmentActionable,
 };

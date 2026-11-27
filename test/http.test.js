@@ -939,6 +939,7 @@ test('机构审核授权只允许后台设置，教师审核复用相同流程�
   const { requestId: newRequest } = await f.good(newParent, 'enrollmentSubmit', {
     ...parentForm, student: { ...student, name: '新增孩子' },
   });
+  f.advance(1000);
   const { requestId: toReject } = await f.good(rejectedParent, 'enrollmentSubmit', parentForm);
   const { requestId: outsideRequest } = await f.good(otherParent, 'enrollmentSubmit', { ...parentForm, token: outsideToken });
   const review = (requestId, decision, extra) =>
@@ -973,6 +974,32 @@ test('机构审核授权只允许后台设置，教师审核复用相同流程�
   assert.deepEqual(teacherOptions.items, [teacherOption]);
   assert.deepEqual(teacherOptions.selected, teacherOption);
 
+  assert.equal(accepted(await review(toReject, 'reject')).status, 'rejected');
+  rejected(await review(toReject, 'reject'), 409, 'CONFLICT');
+  await f.scope(alpha.id).collection('mmw_enrollment_requests').doc(parentRequest)
+    .update({ data: { status: 'approved', studentId: existing.id } });
+  const reviewPage = async (status, size = 2) => accepted(await f.adminRequest('GET',
+    alphaPath + `/records/requests?page=1&pageSize=${size}&status=${status}`, undefined, cookie));
+  const queued = await reviewPage('all');
+  assert.equal(queued.total, 4);
+  assert.ok(queued.items.every(({ status }) => status === 'pending' || status === 'approved'));
+  assert.deepEqual(queued.statusCounts, { all: 4, pending: 3, handled: 1 });
+  const pending = await reviewPage('pending', 5);
+  assert.equal(pending.total, 3);
+  assert.equal(pending.items.find(({ id }) => id === parentRequest)?.status, 'approved');
+  assert.deepEqual(pending.statusCounts, queued.statusCounts);
+  const handled = await reviewPage('handled');
+  assert.equal(handled.total, 1);
+  assert.deepEqual(handled.items.map(({ id }) => id), [toReject]);
+  assert.deepEqual(handled.statusCounts, queued.statusCounts);
+  const summary = accepted(await f.adminRequest('GET', alphaPath + '?view=summary', undefined, cookie));
+  assert.equal(summary.counts.requests, 3);
+  rejected(await f.adminRequest('GET', alphaPath + '/records/requests?status=other', undefined, cookie), 400, 'INVALID_INPUT');
+
+  const progress = async (token) => (await f.good(token, 'enrollmentList')).items.map(({ id, status }) => ({ id, status }));
+  assert.deepEqual(await progress(rejectedParent), [{ id: toReject, status: 'rejected' }]);
+  assert.deepEqual(await progress(otherParent), [{ id: outsideRequest, status: 'pending' }]);
+
   assert.equal(accepted(await review(teacherRequest, 'approve', { teacherId: draft.openid })).status, 'active');
   assert.equal((await f.good(applicant, 'getSession')).teacher.canReviewEnrollment, false);
   rejected(await f.call(applicant, 'listEnrollmentRequests', {}, alpha.id), 403, 'REVIEW_FORBIDDEN');
@@ -982,8 +1009,10 @@ test('机构审核授权只允许后台设置，教师审核复用相同流程�
   const added = accepted(await review(newRequest, 'new'));
   assert.notEqual(added.studentId, existing.id);
   assert.equal((await f.good(newParent, 'getSession')).student.id, added.studentId);
-  assert.equal(accepted(await review(toReject, 'reject')).status, 'rejected');
-  rejected(await review(toReject, 'reject'), 409, 'CONFLICT');
+  assert.deepEqual(await progress(applicant), [{ id: teacherRequest, status: 'active' }]);
+  assert.deepEqual(await progress(parent), [{ id: parentRequest, status: 'active' }]);
+  assert.equal((await f.good(rejectedParent, 'enrollmentSubmit', parentForm)).status, 'pending');
+  assert.deepEqual(await progress(rejectedParent), [{ id: toReject, status: 'pending' }]);
 
   accepted(await permission(false));
   assert.equal((await f.good(reviewer, 'getSession')).teacher.canReviewEnrollment, false);
@@ -995,6 +1024,59 @@ test('机构审核授权只允许后台设置，教师审核复用相同流程�
   rejected(await list(), 403, 'REVIEW_FORBIDDEN');
   accepted(await permission(false));
   rejected(await permission(true), 409, 'CONFLICT');
+});
+
+test('家长可更正或撤回本人提交，日期、照片权限和网页作业同步更新', async (t) => {
+  const f = await fixture(t, { withAdmin: true });
+  const teacher = await f.owner();
+  const parent = await f.login('fixture-edit-homework-parent');
+  const other = await f.login('fixture-edit-homework-other-parent');
+  const { student: child } = await f.joinOrganization(teacher, parent, alpha.id, 'parent');
+  const registration = await f.enrollment(alpha.id);
+  const { token } = await registration.configureCode('parent', { operation: 'view', envVersion: 'trial' });
+  const application = await f.good(other, 'enrollmentSubmit', { token, type: 'parent', student, parent: student, guardianConsent: true });
+  await registration.resolveRequest(application.requestId, { decision: 'approve', studentId: child.id });
+  await f.good(other, 'selectOrganization', { organizationId: alpha.id });
+  const first = accepted(await f.upload(parent, alpha.id));
+  const replacement = accepted(await f.upload(parent, alpha.id, gif));
+  const original = { studentId: child.id, date: futureDay, note: '误传作业', assetIds: [first.id], requestId: 'edit-homework' };
+  const { id } = await f.good(parent, 'addAssignment', original, alpha.id);
+  const source = { studentId: child.id, date: futureDay, section: 'assignments' };
+  const saved = (await f.good(parent, 'getDay', source, alpha.id)).assignments[0];
+  assert.equal(saved.canEdit, true);
+  assert.equal(saved.revision, 0);
+  assert.equal((await f.good(other, 'getDay', source, alpha.id)).assignments[0].canEdit, undefined);
+  const newDate = '2030-07-19';
+  const correction = { studentId: child.id, assignmentId: id, revision: 0, date: newDate, note: '更正', assetIds: [replacement.id] };
+  rejected(await f.call(other, 'updateAssignment', correction, alpha.id), 404, 'NOT_FOUND');
+  rejected(await f.call(teacher, 'withdrawAssignment', correction, alpha.id), 403, 'FORBIDDEN');
+  assert.deepEqual(await f.good(parent, 'updateAssignment', correction, alpha.id), { id, date: newDate });
+  assert.deepEqual(await f.good(parent, 'updateAssignment', correction, alpha.id), { id, date: newDate });
+  rejected(await f.call(parent, 'updateAssignment', { ...correction, note: '过期修改' }, alpha.id), 409, 'CONFLICT');
+  assert.equal((await f.get(saved.images[0].url)).status, 404);
+  assert.equal((await f.good(teacher, 'getDay', source, alpha.id)).assignments.length, 0);
+  const moved = (await f.good(parent, 'getDay', { ...source, date: newDate }, alpha.id)).assignments[0];
+  assert.equal(moved.revision, 1);
+  assert.equal(moved.note, '更正');
+  await expectImage(f, moved.images[0].url, gif, 'image/gif');
+  const range = { studentId: child.id, start: futureDay, end: newDate };
+  assert.deepEqual(await f.good(teacher, 'listAssignmentDates', range, alpha.id), { dates: [newDate], feedbackDates: [] });
+
+  const login = await f.adminRequest('POST', '/session', f.adminLogin);
+  const cookie = login.response.headers.get('set-cookie').split(';')[0];
+  const webPath = `/organizations/${alpha.id}/students/${child.id}/homework`;
+  const web = () => f.adminRequest('GET', `${webPath}?date=${newDate}`, undefined, cookie);
+  const webPhoto = accepted(await web()).assignments[0].images[0].url;
+  assert.equal((await f.adminFetch('GET', webPhoto.replace('/admin-api', ''), undefined, cookie)).status, 200);
+  rejected(await f.call(other, 'withdrawAssignment', { ...correction, revision: 1 }, alpha.id), 404, 'NOT_FOUND');
+  const withdrawal = { studentId: child.id, assignmentId: id, revision: 1 };
+  assert.deepEqual(await f.good(parent, 'withdrawAssignment', withdrawal, alpha.id), { id });
+  assert.deepEqual(await f.good(parent, 'withdrawAssignment', withdrawal, alpha.id), { id });
+  assert.deepEqual(await f.good(parent, 'addAssignment', original, alpha.id), { id });
+  assert.deepEqual(accepted(await web()).assignments, []);
+  assert.equal((await f.adminFetch('GET', webPhoto.replace('/admin-api', ''), undefined, cookie)).status, 404);
+  assert.equal((await f.get(moved.images[0].url)).status, 404);
+  assert.deepEqual(await f.good(teacher, 'listAssignmentDates', range, alpha.id), { dates: [], feedbackDates: [] });
 });
 
 test('未来作业、教师修改反馈、短时图片链接和解绑撤销全链路', async (t) => {
@@ -2312,10 +2394,10 @@ test('拍照解题次数跨机构持久化并按一次提交扣减，激励挑�
   });
 });
 
-function previewFixturePdf() {
+function previewFixturePdf(padding = 0) {
   const streams = [
     '1 0 0 rg BT /F1 52 Tf 1 0 0 1 100 720 Tm <5B664E60> Tj ET\n',
-    '0 0 0 rg 100 720 100 25 re f\n',
+    '0 0 0 rg 100 720 100 25 re f\n' + ' '.repeat(padding),
   ];
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
@@ -2356,7 +2438,7 @@ test('PDF 预览逐页渲染实际文件，并校验用户可见的工具', asyn
   accepted(await f.adminRequest('PUT', '/tools/catalog', {
     revision: 0, categories: [{
       id: 'writing', name: '字帖', teacherVisible: true, parentVisible: true,
-      tools: ['zitie-hanzi', 'sd-make', 'pybz', 'kpyxhz'].map(key => ({
+      tools: ['zitie-hanzi', 'sd-make', 'pybz', 'kpyxhz', 'handwriting-erase'].map(key => ({
         key, teacherVisible: true, parentVisible: key === 'sd-make',
       })),
     }],
@@ -2406,8 +2488,29 @@ test('PDF 预览逐页渲染实际文件，并校验用户可见的工具', asyn
   }
   assert.ok(hasRedGlyphs);
 
+  const finalPdf = Buffer.from(previewFixturePdf(1536 * 1024), 'base64');
+  const uploadPreview = (page, { token = teacher, org = alpha.id, bytes = finalPdf } = {}) => {
+    const form = new FormData();
+    form.append('categoryId', 'writing');
+    form.append('page', page);
+    form.append('pdf', new Blob([bytes], { type: 'application/pdf' }), 'worksheet.pdf');
+    return f.post('/api/v1/tools/pdf-preview', form, token, org);
+  };
+  rejected(await uploadPreview('1', { token: null }), 401, 'UNAUTHENTICATED');
+  rejected(await uploadPreview('1', { token: guest, org: null }), 403, 'FORBIDDEN');
+  rejected(await uploadPreview('1', { org: beta.id }), 409, 'ORG_CHANGED');
+  rejected(await uploadPreview('1x'), 400, 'INVALID_INPUT');
+  rejected(await uploadPreview('1', { bytes: Buffer.from('not pdf') }), 422, 'PDF_PREVIEW_INVALID');
+  rejected(await uploadPreview('1', { bytes: Buffer.alloc(10 * 1024 * 1024 + 1) }), 413, 'INPUT_TOO_LARGE');
+  const multipartFirst = accepted(await uploadPreview('1'));
+  const multipartSecond = accepted(await uploadPreview('2'));
+  assert.deepEqual([multipartFirst.pageCount, multipartSecond.pageCount], [2, 2]);
+  assert.equal(multipartFirst.imageBase64, first.imageBase64);
+  assert.equal(multipartSecond.imageBase64, second.imageBase64);
+
   await config.set({ data: { ...settings, enabled: false } });
   rejected(await preview(), 403, 'FORBIDDEN');
+  rejected(await uploadPreview('1'), 403, 'FORBIDDEN');
 });
 
 test('平台工具图标跨机构使用，图片票据随可见性、图标引用和机构开关撤销', async (t) => {
@@ -2663,7 +2766,7 @@ test('启蒙故事支持后台分页维护与小程序播放，草稿和已撤�
   await expectMissingImage(f, last.audioUrl);
 });
 
-test('启蒙故事旧库迁移后原内容保留，并补齐广告和故事库默认值', async (t) => {
+test('故事旧库迁移保留原内容和素材，两个故事库可独立使用同编号', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'tuoguan-story-ads-'));
   t.after(() => rm(directory, { force: true, recursive: true }));
   const filename = join(directory, 'old.sqlite');
@@ -2687,6 +2790,16 @@ test('启蒙故事旧库迁移后原内容保留，并补齐广告和故事库�
       coverId: 'cover', coverMime: 'image/png', audioId: 'audio', revision: 3, adEnabled: false, adProbability: 0,
       toolKey: 'story-library', transcript: '',
     });
+    const imported = {
+      id: 'old-story', toolKey: 'idiom-stories', title: '另一篇成语故事', description: '', transcript: '故事原文',
+      order: 1, published: true, coverId: 'idiom-cover', coverMime: 'image/png', audioId: 'idiom-audio',
+    };
+    assert.equal((await store.createStory(imported)).toolKey, 'idiom-stories');
+    assert.equal(await store.createStory({ ...imported, coverId: 'next-cover', audioId: 'next-audio' }), null);
+    assert.equal((await store.findStoryAsset('audio', true)).toolKey, 'story-library');
+    assert.equal((await store.findStoryAsset('idiom-audio', true)).toolKey, 'idiom-stories');
+    assert.equal((await store.deleteStory('old-story', 'idiom-stories')).transcript, '故事原文');
+    assert.equal((await store.findStory('old-story')).title, '旧故事');
   } finally {
     await store.close();
   }

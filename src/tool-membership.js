@@ -9,6 +9,7 @@ const { isPaymentConfigured, isMembershipPrice, defaultMembershipPriceFen,
 const orderIdPattern = /^T[A-Za-z0-9]{7,31}$/;
 const pendingWindow = 7 * 24 * 60 * 60 * 1000;
 const reconciliationInterval = 5 * 60 * 1000;
+const refundRecheckInterval = 24 * 60 * 60 * 1000;
 const shanghaiDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' });
 
 function createToolMembership({ store, wechat, config = {}, readConfig = () => config, now = Date.now, onError = () => {} }) {
@@ -45,8 +46,8 @@ function createToolMembership({ store, wechat, config = {}, readConfig = () => c
     return show ? { show, priceFen, paymentAvailable } : { show };
   }
 
-  async function reconcile(order, appKey, notification) {
-    if (order.state === 'refunded' && notification !== 'refund') return 'refunded';
+  async function reconcile(order, appKey, { notification, recheckRefund = false } = {}) {
+    if (order.state === 'refunded' && !recheckRefund) return 'refunded';
     if (!appKey) fail('PAYMENT_UNAVAILABLE', '支付服务暂未开通。');
     let payment;
     try {
@@ -152,6 +153,17 @@ function createToolMembership({ store, wechat, config = {}, readConfig = () => c
     return { lifetimeMember: await store.hasToolMembership(openid), status: state === 'awaiting_ack' ? 'delivered' : state };
   }
 
+  async function syncOrder(id) {
+    if (typeof id !== 'string' || !orderIdPattern.test(id)) fail('INVALID_INPUT', '开通订单号无效。');
+    const order = await orders.read(id);
+    if (!order) fail('NOT_FOUND', '没有找到会员开通订单。');
+    const { appKey, paymentDisabled } = await paymentConfig();
+    if (paymentDisabled || !appKey || typeof wechat.queryVirtualPayment !== 'function') {
+      fail('PAYMENT_UNAVAILABLE', '当前环境无法向微信查单。');
+    }
+    return { status: await reconcile(order, appKey, { recheckRefund: true }) };
+  }
+
   async function notify(event) {
     if (event.Event === 'xpay_subscribe_ios_refund_query_notify') {
       return { ErrCode: 0, ErrMsg: 'success', IosRefundQueryResponse: {
@@ -175,7 +187,7 @@ function createToolMembership({ store, wechat, config = {}, readConfig = () => c
         fail('PAYMENT_ORDER_MISMATCH', '支付通知商品或金额不一致。');
       }
     }
-    const state = await reconcile(order, (await paymentConfig()).appKey, refund ? 'refund' : 'delivery');
+    const state = await reconcile(order, (await paymentConfig()).appKey, { notification: true, recheckRefund: refund });
     if (state !== 'refunded' && (!delivery || !['delivered', 'awaiting_ack'].includes(state))) {
       fail('PAYMENT_PENDING', '等待微信同步订单状态。');
     }
@@ -187,11 +199,15 @@ function createToolMembership({ store, wechat, config = {}, readConfig = () => c
     if (checking) return;
     checking = true;
     try {
-      const { appKey } = await paymentConfig();
-      if (!appKey) return;
+      const { appKey, paymentDisabled } = await paymentConfig();
+      if (!appKey || paymentDisabled) return;
       const current = now();
       const pending = await orders.due(current - reconciliationInterval, current - pendingWindow);
-      const results = await Promise.allSettled(pending.map(order => reconcile(order, appKey)));
+      const refunds = await orders.refundsDue(current - refundRecheckInterval);
+      const results = await Promise.allSettled([
+        ...pending.map(order => reconcile(order, appKey)),
+        ...refunds.map(order => reconcile(order, appKey, { recheckRefund: true })),
+      ]);
       const failed = results.find(result => result.status === 'rejected');
       if (failed) onError(failed.reason);
     } finally {
@@ -199,7 +215,7 @@ function createToolMembership({ store, wechat, config = {}, readConfig = () => c
     }
   }
 
-  return { status, rewardPopup, createOrder, confirmOrder, notify, reconcilePending };
+  return { status, rewardPopup, createOrder, confirmOrder, syncOrder, notify, reconcilePending };
 }
 
 module.exports = { createToolMembership, reconciliationInterval };
