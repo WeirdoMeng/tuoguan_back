@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
 const { once } = require('node:events');
 const { mkdtemp, rm } = require('node:fs/promises');
@@ -17,9 +18,12 @@ const { createAdminRouter } = require('../src/admin-http');
 const { createHttpApp } = require('../src/http');
 const { createMediaStorage } = require('../src/media');
 const { openStore } = require('../src/store');
+const { studentTeacherAssignment } = require('../src/student-teachers');
 const { createEnrollment } = require('../src/enrollment');
 const { WeChatError } = require('../src/wechat');
 const { createPhotoSolving } = require('../src/photo-solving');
+const { createSecurityLog, accountReference } = require('../src/security-log');
+const { createSecurityLogQuery } = require('../src/security-log-query');
 const { localQrCode, registrationQrConfig } = require('../scripts/local-registration-qr');
 
 const alpha = { id: 'alpha-center', name: '青蓝托管', ownerOpenid: 'fixture-owner-alpha' };
@@ -52,7 +56,7 @@ function rejected(result, status, code) {
   assert.equal(Object.hasOwn(result.body, 'data'), false);
 }
 
-async function fixture(t, { withAdmin = false, adminQrConfig, photoSolving } = {}) {
+async function fixture(t, { withAdmin = false, withAudit = false, adminQrConfig, photoSolving } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'tuoguan-http-'));
   const filename = join(directory, 'backend.sqlite');
   const server = createServer();
@@ -101,12 +105,17 @@ async function fixture(t, { withAdmin = false, adminQrConfig, photoSolving } = {
   });
   const adminLogin = { username: 'fixture-admin', password: randomBytes(24).toString('base64url') };
   const passwordHash = withAdmin || adminQrConfig ? await hashAdminPassword(adminLogin.password) : null;
+  const logDirectory = join(directory, 'security-logs');
+  const auditKey = withAudit ? randomBytes(32) : undefined;
+  const securityLog = withAudit ? createSecurityLog({ directory: logDirectory, key: auditKey, publicOrigin: origin, now }) : undefined;
+  const securityLogQuery = withAudit ? createSecurityLogQuery({ directory: logDirectory, key: auditKey, now }) : undefined;
   function attachApp() {
     const adminRouter = passwordHash ? createAdminRouter({
       store, username: adminLogin.username, passwordHash, secure: false, origins: [],
       mediaStorage, now, ...(adminQrConfig || { qrCode: wechat.qrCode }),
+      securityLogQuery, securityLogKey: auditKey,
     }) : undefined;
-    server.on('request', createHttpApp({ store, wechat, mediaStorage, adminRouter, photoSolving, now, onError: (error) => unhandled.push(error) }));
+    server.on('request', createHttpApp({ store, wechat, mediaStorage, adminRouter, photoSolving, securityLog, now, onError: (error) => unhandled.push(error) }));
   }
   attachApp();
 
@@ -158,9 +167,10 @@ async function fixture(t, { withAdmin = false, adminQrConfig, photoSolving } = {
     });
   }
 
-  function assign(organizationId, studentId, teacher) {
+  function assign(organizationId, studentId, teacher, { legacy = false } = {}) {
+    const teacherOpenid = tokenOwners.get(teacher);
     return store.scope(organizationId).collection('mmw_students').doc(studentId)
-      .update({ data: { teacherOpenid: tokenOwners.get(teacher) } });
+      .update({ data: legacy ? { teacherOpenids: null, teacherOpenid } : studentTeacherAssignment([teacherOpenid]) });
   }
 
   function archive(organizationId, studentId) {
@@ -222,7 +232,7 @@ async function fixture(t, { withAdmin = false, adminQrConfig, photoSolving } = {
 
   return {
     post, login, call, good, owner, enrollment, assign, archive, joinOrganization, upload, get, qrRequests, now,
-    adminLogin, adminRequest, adminFetch, financeFetch, reopenStore,
+    adminLogin, adminRequest, adminFetch, financeFetch, reopenStore, auditKey,
     admin: createAdminData(store, { now, qrCode: wechat.qrCode }),
     scope: (id) => store.scope(id),
     advance(ms) { currentTime += ms; },
@@ -409,8 +419,8 @@ test('微信身份可信，固定码登记经审核，父母和兄弟姐妹按�
   rejected(await f.call(primary, 'saveProfile', {
     studentId: first.id, parent: { ...student, contact1: '+8613000000100' },
   }, alpha.id), 400, 'INVALID_INPUT');
-  assert.deepEqual(await f.good(formerOwner, 'listStudents', {}, alpha.id), { items: [] });
-  assert.deepEqual(await f.good(teacher, 'listStudents', {}, alpha.id), { items: [] }); // Two enabled teachers.
+  assert.deepEqual(await f.good(formerOwner, 'listStudents', {}, alpha.id), { items: [first] });
+  assert.deepEqual(await f.good(teacher, 'listStudents', {}, alpha.id), { items: [first] });
   await f.assign(alpha.id, first.id, teacher);
 
   const secondRequest = await f.good(secondary, 'enrollmentSubmit', { ...form,
@@ -760,7 +770,7 @@ test('仅有一位启用老师时新生自动分配，已绑定家长可直接�
   assert.deepEqual((await f.good(teacher, 'listStudents', {}, beta.id)).items.map(({ id }) => id), [reviewed.studentId]);
 
   const missingTeacher = await f.login('fixture-removed-teacher');
-  await f.assign(beta.id, reviewed.studentId, missingTeacher);
+  await f.assign(beta.id, reviewed.studentId, missingTeacher, { legacy: true });
   const otherGuardian = await f.login('fixture-siblings-other-guardian');
   const application = await f.good(otherGuardian, 'enrollmentSubmit', form);
   await enrollment.resolveRequest(application.requestId, { decision: 'approve', studentId: reviewed.studentId });
@@ -774,6 +784,82 @@ test('仅有一位启用老师时新生自动分配，已绑定家长可直接�
   assert.deepEqual(await f.good(parent, 'enrollmentSubmit', siblingForm), result);
   assert.deepEqual((await f.good(teacher, 'listStudents', {}, beta.id)).items.map(({ id }) => id).sort(),
     [reviewed.studentId, result.student.id].sort());
+});
+
+test('家长审核通过后分配给启用的老师，可在网页调整名单并共同维护反馈', async (t) => {
+  const f = await fixture(t, { withAdmin: true });
+  const owner = await f.owner();
+  const teacherId = 'fixture-shared-feedback-teacher';
+  const inactiveId = 'fixture-inactive-teacher';
+  const teacher = await f.login(teacherId);
+  await f.joinOrganization(owner, teacher, alpha.id, 'teacher');
+  await f.joinOrganization(owner, await f.login(inactiveId), alpha.id, 'teacher');
+
+  const login = await f.adminRequest('POST', '/session', f.adminLogin);
+  accepted(login);
+  const cookie = login.response.headers.get('set-cookie').split(';')[0];
+  const web = (method, path, input) => f.adminRequest(method, '/organizations/' + alpha.id + path, input, cookie);
+  accepted(await web('PATCH', '/teachers/' + inactiveId, { status: 'disabled' }));
+
+  const registration = await f.enrollment(alpha.id);
+  const { token } = await registration.configureCode('parent', { operation: 'view' });
+  const parent = await f.login('fixture-shared-feedback-parent');
+  const form = { token, type: 'parent', student, parent: student, guardianConsent: true };
+  const request = await f.good(parent, 'enrollmentSubmit', form);
+  const { studentId } = accepted(await web('PATCH', '/enrollment-requests/' + request.requestId, { decision: 'new' }));
+  await f.good(parent, 'selectOrganization', { organizationId: alpha.id });
+  const records = async (filter = '') => accepted(await web('GET', '/records/students' + filter)).items;
+  assert.deepEqual((await records('?teacherFilter=' + teacherId)).map(({ id }) => id), [studentId]);
+  assert.deepEqual(new Set((await records())[0].teacherOpenids), new Set([alpha.ownerOpenid, teacherId]));
+  assert.deepEqual(accepted(await web('GET', '/records/teachers')).items
+    .filter(entry => entry.active).map(entry => entry.studentCount), [1, 1]);
+  for (const member of [owner, teacher]) {
+    assert.deepEqual((await f.good(member, 'listStudents', {}, alpha.id)).items.map(({ id }) => id), [studentId]);
+  }
+
+  const query = { studentId, date: futureDay };
+  const photo = accepted(await f.upload(parent, alpha.id));
+  await f.good(parent, 'addAssignment', { ...query, note: '共同查看的作业', assetIds: [photo.id] }, alpha.id);
+  const day = await f.good(owner, 'getDay', query, alpha.id);
+  const ownerPhoto = day.assignments[0].images[0].url;
+  const shared = await f.good(teacher, 'getDay', query, alpha.id);
+  assert.equal(day.assignments[0].id, shared.assignments[0].id);
+  await expectImage(f, ownerPhoto, png, 'image/png');
+
+  const feedbackPhoto = accepted(await f.upload(owner, alpha.id));
+  const initialFeedback = await f.good(owner, 'saveFeedback', {
+    ...query, status: 'pending', note: '初次反馈', assetIds: [feedbackPhoto.id],
+  }, alpha.id);
+  const editedFeedback = await f.good(teacher, 'saveFeedback', {
+    ...query, status: 'done', note: '另一位老师更新', assetIds: [feedbackPhoto.id],
+  }, alpha.id);
+  assert.equal(editedFeedback.id, initialFeedback.id);
+  assert.equal((await f.good(parent, 'getDay', query, alpha.id)).feedback.note, '另一位老师更新');
+  const studentPath = '/students/' + studentId;
+  rejected(await web('PATCH', studentPath, { teacherOpenids: [beta.ownerOpenid] }), 400, 'INVALID_INPUT');
+  rejected(await web('PATCH', studentPath, { teacherOpenids: [inactiveId] }), 400, 'INVALID_INPUT');
+  accepted(await web('PATCH', studentPath, { teacherOpenids: [teacherId] }));
+  rejected(await f.call(owner, 'getDay', query, alpha.id), 403, 'FORBIDDEN');
+  rejected(await f.call(owner, 'saveFeedback', { ...query, status: 'done' }, alpha.id), 403, 'FORBIDDEN');
+  await expectMissingImage(f, ownerPhoto);
+
+  const guardian = await f.login('fixture-shared-feedback-second-guardian');
+  const binding = await f.good(guardian, 'enrollmentSubmit', form);
+  accepted(await web('PATCH', '/enrollment-requests/' + binding.requestId, { decision: 'approve', studentId }));
+  assert.deepEqual((await records())[0].teacherOpenids, [teacherId]);
+
+  assert.equal(accepted(await web('POST', '/assign-students', {
+    studentIds: [studentId], teacherOpenids: [teacherId, alpha.ownerOpenid, teacherId],
+  })).updatedCount, 1);
+  assert.deepEqual((await records())[0].teacherOpenids, [teacherId, alpha.ownerOpenid]);
+  accepted(await web('PATCH', '/teachers/' + teacherId, { status: 'disabled' }));
+  assert.deepEqual((await records())[0].teacherOpenids, [alpha.ownerOpenid]);
+  assert.equal((await f.good(owner, 'getDay', query, alpha.id)).feedback.note, '另一位老师更新');
+
+  accepted(await web('POST', '/assign-students', { studentIds: [studentId], teacherOpenids: [] }));
+  assert.deepEqual((await records('?assignment=unassigned'))[0].teacherOpenids, []);
+  assert.deepEqual(await f.good(owner, 'listStudents', {}, alpha.id), { items: [] });
+  assert.equal((await f.good(parent, 'getDay', query, alpha.id)).feedback.status, 'done');
 });
 
 test('家长姓名和与孩子关系跨登记审核及档案读取按绑定保存', async (t) => {
@@ -1077,6 +1163,104 @@ test('家长可更正或撤回本人提交，日期、照片权限和网页作�
   assert.equal((await f.adminFetch('GET', webPhoto.replace('/admin-api', ''), undefined, cookie)).status, 404);
   assert.equal((await f.get(moved.images[0].url)).status, 404);
   assert.deepEqual(await f.good(teacher, 'listAssignmentDates', range, alpha.id), { dates: [], feedbackDates: [] });
+});
+
+test('作业和反馈共用图片、视频和文档，保留旧客户端编辑与媒体权限', async (t) => {
+  const f = await fixture(t, { withAdmin: true });
+  const teacher = await f.owner();
+  const parent = await f.login('fixture-homework-media-parent');
+  const guest = await f.login('fixture-homework-media-guest');
+  const { student: child } = await f.joinOrganization(teacher, parent, alpha.id, 'parent');
+  const day = { date: futureDay, studentId: child.id };
+  const pdf = Buffer.from('%PDF-1.7\n');
+  const mp4 = Buffer.from('000000186674797069736f6d0000020069736f6d6d703431', 'hex');
+  const upload = (token, name, kind, bytes, organizationId = alpha.id) => {
+    const form = new FormData();
+    form.set('file', new Blob([bytes]), 'upload');
+    form.set('name', name);
+    form.set('kind', kind);
+    return f.post('/api/v1/homework/attachments', form, token, organizationId);
+  };
+  rejected(await upload(undefined, '任务.pdf', 'file', pdf), 401, 'UNAUTHENTICATED');
+  rejected(await upload(guest, '任务.pdf', 'file', pdf), 403, 'NOT_BOUND');
+  rejected(await upload(parent, '任务.pdf', 'file', Buffer.from('<html>not a PDF</html>')), 400, 'INVALID_UPLOAD');
+  rejected(await upload(parent, '任务.pdf', 'file', Buffer.concat([pdf, Buffer.alloc(20 * 1024 * 1024)])), 413, 'INPUT_TOO_LARGE');
+
+  const photo = accepted(await f.upload(parent, alpha.id));
+  const video = accepted(await upload(parent, '讲解.mp4', 'video', mp4));
+  const document = accepted(await upload(teacher, '学习任务.pdf', 'file', pdf));
+  const twentyPhotos = Array.from({ length: 20 }, (_, i) => i.toString(16).padStart(32, '0'));
+  rejected(await f.call(parent, 'addAssignment', { ...day, assetIds: twentyPhotos, attachmentIds: [video.id] }, alpha.id),
+    400, 'INVALID_INPUT');
+  rejected(await f.call(teacher, 'publishPost', { type: 'daily', date: futureDay, title: '日常', content: '测试', assetIds: [document.id] }, alpha.id),
+    400, 'INVALID_UPLOAD');
+  rejected(await f.call(parent, 'addAssignment', { ...day, attachmentIds: [document.id] }, alpha.id), 403, 'FORBIDDEN');
+  const { id } = await f.good(parent, 'addAssignment', { ...day, assetIds: [photo.id], attachmentIds: [video.id] }, alpha.id);
+  await f.good(teacher, 'saveFeedback', { ...day, status: 'done', attachmentIds: [document.id] }, alpha.id);
+  await f.good(teacher, 'saveFeedback', { ...day, status: 'done', note: '旧版只修改文字' }, alpha.id);
+  const uploaded = await f.good(parent, 'getDay', day, alpha.id);
+  assert.deepEqual(uploaded.assignments[0].images.map(item => item.id), [photo.id]);
+  assert.deepEqual(uploaded.assignments[0].attachments.map(({ id, name, kind, size }) => ({ id, name, kind, size })),
+    [{ id: video.id, name: '讲解.mp4', kind: 'video', size: mp4.length }]);
+  const range = await fetch(uploaded.assignments[0].attachments[0].url, { headers: { range: 'bytes=4-7' } });
+  assert.equal(range.status, 206);
+  assert.equal(await range.text(), 'ftyp');
+  const docUrl = uploaded.feedback.attachments[0].url;
+  const download = await f.get(docUrl);
+  assert.equal(download.headers.get('content-type'), 'application/pdf');
+  assert.match(download.headers.get('content-disposition'), /^attachment;.*filename\*=UTF-8/);
+  assert.equal(await download.text(), pdf.toString());
+
+  const admin = await f.adminRequest('POST', '/session', f.adminLogin);
+  const cookie = admin.response.headers.get('set-cookie').split(';')[0];
+  const webPath = `/organizations/${alpha.id}/students/${child.id}/homework`;
+  const readWeb = async () => accepted(await f.adminRequest('GET', `${webPath}?date=${futureDay}`, undefined, cookie));
+  const web = await readWeb();
+  const webDoc = web.feedback.attachments[0].url.replace('/admin-api', '');
+  assert.equal((await f.adminFetch('GET', webDoc, undefined, cookie)).headers.get('content-type'), 'application/pdf');
+  accepted(await f.adminRequest('PUT', webPath + '/feedback', { status: 'done', date: futureDay, note: '网页补充说明' }, cookie));
+  assert.equal((await readWeb()).feedback.attachments[0].id, document.id);
+  const videoBytes = execFileSync(process.env.FFMPEG_PATH || require('ffmpeg-static'), [
+    '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=64x64:d=1',
+    '-c:v', 'libx264', '-movflags', 'frag_keyframe+empty_moov', '-f', 'mp4', 'pipe:1',
+  ]);
+  const webUpload = (kind, name, bytes) => {
+    const form = new FormData();
+    form.set('kind', kind);
+    form.set('name', name);
+    form.set('file', new Blob([bytes]), 'upload');
+    return f.adminRequest('POST', webPath + '/attachments?date=' + futureDay, form, cookie);
+  };
+  const webAttachment = accepted(await webUpload('video', '演示.mp4', videoBytes));
+  const webFile = accepted(await webUpload('file', '练习.pdf', pdf));
+  const pictureForm = new FormData();
+  pictureForm.set('file', new Blob([png]), 'feedback.png');
+  const webPhoto = accepted(await f.adminRequest('POST', webPath + '/photos?date=' + futureDay, pictureForm, cookie));
+  const mixed = { date: futureDay, status: 'done', mediaIds: [webAttachment.id, webPhoto.id],
+    attachmentIds: [document.id, webFile.id] };
+  rejected(await f.adminRequest('PUT', webPath + '/feedback', { ...mixed, mediaIds: [webAttachment.id, webFile.id],
+    attachmentIds: [document.id] }, cookie), 400, 'INVALID_UPLOAD');
+  accepted(await f.adminRequest('PUT', webPath + '/feedback', mixed, cookie));
+  const assertOrder = (feedback) => assert.deepEqual(feedback.media.map(item => item.id), mixed.mediaIds);
+  const webFeedback = (await readWeb()).feedback;
+  assertOrder(webFeedback);
+  const webPoster = webFeedback.media[0].posterUrl.replace('/admin-api', '');
+  assert.equal((await f.adminFetch('GET', webPoster)).status, 401);
+  const jpeg = await f.adminFetch('GET', webPoster, undefined, cookie);
+  assert.equal(jpeg.headers.get('content-type'), 'image/jpeg');
+  assert.equal(Buffer.from(await jpeg.arrayBuffer()).subarray(0, 3).toString('hex'), 'ffd8ff');
+  const feedback = (await f.good(parent, 'getDay', day, alpha.id)).feedback;
+  assertOrder(feedback);
+  assert.equal((await f.get(feedback.media[0].posterUrl)).headers.get('content-type'), 'image/jpeg');
+  assert.deepEqual(feedback.attachments.filter(item => item.kind === 'file').map(item => item.name), ['学习任务.pdf', '练习.pdf']);
+  await f.good(teacher, 'saveFeedback', { ...day, status: 'done', note: '旧客户端修改', assetIds: [webPhoto.id] }, alpha.id);
+  assertOrder((await readWeb()).feedback);
+
+  await f.good(parent, 'updateAssignment', { ...day, assignmentId: id, revision: 0, note: '仅保留图片',
+    assetIds: [photo.id], attachmentIds: [] }, alpha.id);
+  assert.equal((await f.get(uploaded.assignments[0].attachments[0].url)).status, 404);
+  await f.archive(alpha.id, child.id);
+  assert.equal((await f.get(docUrl)).status, 404);
 });
 
 test('未来作业、教师修改反馈、短时图片链接和解绑撤销全链路', async (t) => {
@@ -1490,6 +1674,115 @@ test('同机构教师可编辑重新发布和删除动态，原分享编号保�
   rejected(await f.call(parent, 'getPost', { id: first.id }, alpha.id), 404, 'NOT_FOUND');
   assert.deepEqual((await f.good(parent, 'listPosts', { type: 'daily' }, alpha.id)).items, []);
   await expectMissingImage(f, readAfter.images[1].url);
+});
+
+test('分享卡片只公开指定的动态、菜谱或反馈及其附件', async (t) => {
+  const f = await fixture(t);
+  const teacher = await f.owner();
+  const parent = await f.login('fixture-share-parent');
+  const visitor = await f.login('fixture-share-visitor');
+  const outsider = await f.owner(beta);
+  const { student: child } = await f.joinOrganization(teacher, parent, alpha.id, 'parent');
+  const read = (token) => f.post('/api/v1/shared-records/read', { token });
+  const calls = (role, action, params) => f.good(role, action, params, alpha.id);
+  const photo = accepted(await f.upload(teacher, alpha.id));
+  const otherPhoto = accepted(await f.upload(teacher, alpha.id, gif, 'image/gif'));
+  const meal = { type: 'meal', date: futureDay, title: '测试餐食', note: '今日餐食', assetIds: [photo.id] };
+  const { post } = await calls(teacher, 'publishPost', meal);
+  const { post: daily } = await calls(teacher, 'publishPost', {
+    ...meal, type: 'daily', title: '测试日常', assetIds: [otherPhoto.id],
+  });
+  const { post: privatePost } = await calls(parent, 'getPost', { id: post.id, includeShare: true });
+  const sharedMeal = accepted(await read(privatePost.shareToken));
+  assert.deepEqual(sharedMeal, {
+    type: 'post', title: meal.title, date: meal.date, note: meal.note,
+    images: [{ id: photo.id, url: sharedMeal.images[0].url }],
+  });
+  const photoUrl = sharedMeal.images[0].url;
+  await expectImage(f, photoUrl, png, 'image/png');
+  await expectMissingImage(f, photoUrl.replace(photo.id, otherPhoto.id));
+  const { post: privateDaily } = await calls(parent, 'getPost', { id: daily.id, includeShare: true });
+  assert.equal(accepted(await read(privateDaily.shareToken)).title, daily.title);
+  rejected(await read(privatePost.shareToken.replace(/^./, char => char === 'A' ? 'B' : 'A')), 404, 'NOT_FOUND');
+  rejected(await read(new URL(privatePost.images[0].url).pathname.split('/').at(-1)), 404, 'NOT_FOUND');
+  rejected(await f.call(visitor, 'listPosts', { type: 'meal' }, alpha.id), 403, 'NOT_BOUND');
+  rejected(await f.call(outsider, 'getPost', { id: post.id, includeShare: true }, beta.id), 404, 'NOT_FOUND');
+
+  await calls(teacher, 'updatePost', { ...meal, id: post.id, revision: post.revision, note: '更新后的正文' });
+  assert.equal(accepted(await read(privatePost.shareToken)).note, '更新后的正文');
+  await expectImage(f, photoUrl, png, 'image/png');
+  const { post: updated } = await calls(teacher, 'getPost', { id: post.id, includeShare: true });
+  assert.equal(accepted(await read(updated.shareToken)).note, '更新后的正文');
+  await calls(teacher, 'deletePost', { id: post.id });
+  rejected(await read(updated.shareToken), 404, 'SHARED_RECORD_UNAVAILABLE');
+  rejected(await read(privatePost.shareToken), 404, 'SHARED_RECORD_UNAVAILABLE');
+  assert.equal((await f.get(photoUrl)).status, 404);
+
+  const weekStart = '2030-07-15';
+  const menuPhoto = accepted(await f.upload(teacher, alpha.id));
+  const menu = (await calls(teacher, 'saveWeeklyMenu', {
+    weekStart, days: [{ meat: '番茄牛腩' }, {}, {}, {}, {}], assetIds: [menuPhoto.id], revision: 0,
+  })).menu;
+  const menuShare = (await calls(parent, 'getWeeklyMenu', { weekStart, includeShare: true })).menu.shareToken;
+  const sharedMenu = accepted(await read(menuShare));
+  assert.equal(sharedMenu.weekStart, weekStart);
+  assert.equal(sharedMenu.days[0].meat, '番茄牛腩');
+  await expectImage(f, sharedMenu.images[0].url, png, 'image/png');
+  await calls(teacher, 'saveWeeklyMenu', { weekStart, days: menu.days, assetIds: [], revision: menu.revision });
+  assert.deepEqual(accepted(await read(menuShare)).images, []);
+  await expectMissingImage(f, sharedMenu.images[0].url);
+
+  const pdf = Buffer.from('%PDF-1.7\n');
+  const mp4 = Buffer.from('000000186674797069736f6d0000020069736f6d6d703431', 'hex');
+  const uploadAttachment = async (name, kind, bytes) => {
+    const form = new FormData();
+    form.set('file', new Blob([bytes]), 'upload');
+    form.set('name', name);
+    form.set('kind', kind);
+    return accepted(await f.post('/api/v1/homework/attachments', form, teacher, alpha.id));
+  };
+  const document = await uploadAttachment('反馈说明.pdf', 'file', pdf);
+  const video = await uploadAttachment('讲解.mp4', 'video', mp4);
+  const day = { studentId: child.id, date: futureDay, includeShare: true };
+  const assignmentPhoto = accepted(await f.upload(parent, alpha.id));
+  await calls(parent, 'addAssignment', { ...day, assetIds: [assignmentPhoto.id] });
+  const { shareToken } = await calls(teacher, 'saveFeedback', {
+    ...day, status: 'done', note: '本次反馈内容', attachmentIds: [document.id, video.id],
+  });
+  const sharedFeedback = accepted(await read(shareToken));
+  const [attachment, clip] = sharedFeedback.attachments;
+  const clipDetails = { id: video.id, name: '讲解.mp4', kind: 'video', size: mp4.length, url: clip.url, posterUrl: clip.url + '?poster=1' };
+  assert.deepEqual(sharedFeedback, {
+    type: 'feedback', title: '作业完成反馈', studentName: child.name, date: futureDay, status: 'done',
+    note: '本次反馈内容', media: [clipDetails], images: [],
+    attachments: [
+      { id: document.id, name: '反馈说明.pdf', kind: 'file', size: pdf.length, url: attachment.url },
+      clipDetails,
+    ],
+  });
+  const response = await f.get(attachment.url);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'application/pdf');
+  assert.equal(await response.text(), pdf.toString());
+  const range = await fetch(clip.url, { headers: { range: 'bytes=4-7' } });
+  assert.equal(range.status, 206);
+  assert.equal(await range.text(), 'ftyp');
+  await expectMissingImage(f, attachment.url.replace(document.id, assignmentPhoto.id));
+  assert.equal((await calls(parent, 'getDay', day)).feedback.shareToken, undefined);
+  rejected(await f.call(visitor, 'getDay', day, alpha.id), 403, 'NOT_BOUND');
+  const teacherShare = (await calls(teacher, 'getDay', day)).feedback.shareToken;
+  assert.deepEqual(Object.keys(accepted(await read(teacherShare))), Object.keys(sharedFeedback));
+  await calls(teacher, 'saveFeedback', { ...day, status: 'done', note: '已更新反馈' });
+  assert.equal(accepted(await read(shareToken)).note, '已更新反馈');
+  assert.equal((await f.get(attachment.url)).status, 200);
+  await f.archive(alpha.id, child.id);
+  rejected(await read(shareToken), 404, 'SHARED_RECORD_UNAVAILABLE');
+  assert.equal((await f.get(attachment.url)).status, 404);
+
+  f.advance(10 * 365 * 24 * 60 * 60 * 1000);
+  const dayAfterYears = accepted(await read(privateDaily.shareToken));
+  assert.equal(dayAfterYears.title, daily.title);
+  await expectImage(f, dayAfterYears.images[0].url, gif, 'image/gif');
 });
 
 test('小程序财务默认关闭，授权与撤权立即作用于既有教师会话', async (t) => {
@@ -2818,4 +3111,78 @@ test('故事旧库迁移保留原内容和素材，两个故事库可独立使�
   } finally {
     await store.close();
   }
+});
+
+test('审计详情区分实际操作对象与同一账号在不同机构的当前关联', async (t) => {
+  const f = await fixture(t, { withAdmin: true, withAudit: true });
+  const teacher = await f.owner(alpha);
+  const betaTeacher = await f.owner(beta);
+  const openid = 'fixture-dual-role';
+  const person = await f.login(openid);
+  const { student: child } = await f.joinOrganization(teacher, person, alpha.id, 'parent');
+  await f.joinOrganization(betaTeacher, person, beta.id, 'teacher');
+  rejected(await f.call(person, 'selectOrganization', { organizationId: 'unverified-org' }), 403, 'FORBIDDEN');
+  await f.good(person, 'selectOrganization', { organizationId: alpha.id });
+  const guessed = '1'.repeat(32);
+  rejected(await f.call(person, 'addAssignment', { studentId: guessed, date: futureDay, note: '越权样例' }, alpha.id), 403, 'FORBIDDEN');
+  await f.good(person, 'addAssignment', { date: futureDay, note: '样例内容' }, alpha.id);
+  const { shareToken } = await f.good(teacher, 'saveFeedback', {
+    studentId: child.id, date: futureDay, status: 'done', includeShare: true,
+  }, alpha.id);
+  accepted(await f.post('/api/v1/shared-records/read', { token: shareToken }));
+
+  const login = await f.adminRequest('POST', '/session', f.adminLogin);
+  const cookie = login.response.headers.get('set-cookie').split(';')[0];
+  const route = '/security-logs/subjects';
+  const query = (scope, reference, subject) => route + '?' + new URLSearchParams({
+    ...(scope ? { scope, reference } : {}), ...subject,
+  });
+  const logs = accepted(await f.adminRequest('GET', '/security-logs?action=addAssignment', undefined, cookie)).items;
+  const success = logs.find(({ status }) => status === 200);
+  const denied = logs.find(({ status }) => status === 403);
+  assert.deepEqual(success.subject, { organizationId: alpha.id, studentId: child.id });
+  assert.deepEqual(denied.subject, { organizationId: alpha.id, studentId: null });
+  const identityPath = query(success.account.scope, success.account.reference, success.subject);
+  rejected(await f.adminRequest('GET', identityPath), 401, 'UNAUTHENTICATED');
+  const result = accepted(await f.adminRequest('GET', identityPath, undefined, cookie));
+  assert.deepEqual(result.subject, {
+    organizationId: alpha.id, organizationName: alpha.name, studentId: child.id, studentName: child.name,
+  });
+  assert.deepEqual(result.bindings, [
+    { role: 'parent', studentId: child.id, studentName: child.name, organizationId: alpha.id, organizationName: alpha.name },
+    { role: 'teacher', name: '测试老师', organizationId: beta.id, organizationName: beta.name },
+  ]);
+  assert.deepEqual(success.bindings, result.bindings);
+  assert.equal(success.bindingCount, 2);
+  assert.doesNotMatch(JSON.stringify(result), /fixture-dual-role|13000000100/);
+  await f.adminRequest('GET', '/organizations/' + alpha.id + '/students/' + child.id + '/homework?date=' + futureDay, undefined, cookie)
+    .then(accepted);
+  const adminEvent = accepted(await f.adminRequest('GET', '/security-logs?keyword=homework', undefined, cookie)).items[0];
+  assert.deepEqual(adminEvent.subject, success.subject);
+  assert.equal(adminEvent.account.scope, 'admin');
+  const shared = accepted(await f.adminRequest('GET', '/security-logs?keyword=shared-records', undefined, cookie)).items[0];
+  assert.deepEqual(shared.subject, success.subject);
+  assert.equal(shared.account, null);
+  const failedSwitch = accepted(await f.adminRequest('GET', '/security-logs?action=selectOrganization&status=403', undefined, cookie)).items[0];
+  assert.equal(failedSwitch.subject, null);
+  const platform = accepted(await f.adminRequest('GET', query('admin', accountReference(f.auditKey, 'admin', f.adminLogin.username)), undefined, cookie));
+  assert.deepEqual(platform.bindings, [{ role: 'platform', name: f.adminLogin.username }]);
+
+  const staffLogin = { username: 'audit-fixture-org', password: randomBytes(18).toString('hex') };
+  accepted(await f.adminRequest('POST', '/accounts', { ...staffLogin, organizationIds: [alpha.id, beta.id] }, cookie));
+  const staff = await f.adminRequest('POST', '/session', staffLogin);
+  const staffCookie = staff.response.headers.get('set-cookie').split(';')[0];
+  rejected(await f.adminRequest('GET', identityPath, undefined, staffCookie), 403, 'FORBIDDEN');
+  const admin = accepted(await f.adminRequest('GET', query('admin', accountReference(f.auditKey, 'admin', staffLogin.username)), undefined, cookie));
+  assert.deepEqual(admin.bindings[0].organizations, [
+    { organizationId: alpha.id, organizationName: alpha.name }, { organizationId: beta.id, organizationName: beta.name },
+  ]);
+  rejected(await f.adminRequest('GET', route + '?organizationId=../unsafe', undefined, cookie), 400, 'INVALID_INPUT');
+
+  await f.admin.unlinkParent(alpha.id, child.id, openid);
+  const later = accepted(await f.adminRequest('GET', identityPath, undefined, cookie));
+  assert.deepEqual(later.bindings, [result.bindings[1]]);
+  assert.deepEqual(later.subject, result.subject);
+  const latestList = accepted(await f.adminRequest('GET', '/security-logs?action=addAssignment', undefined, cookie));
+  assert.deepEqual(latestList.items.find(({ status }) => status === 200).bindings, later.bindings);
 });

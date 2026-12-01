@@ -1,17 +1,20 @@
 'use strict';
 
 const {
-  BusinessError, fail, text, parentFields, childFields, day, documentId, assetIds, requestId, postType,
+  BusinessError, fail, text, parentFields, childFields, day, documentId, requestId, postType,
 } = require('./validation');
 const {
   collections, newId, recordId, getDocument, setDocument, updateDocument, collectRecords,
 } = require('./business-database');
 const { createMedia } = require('./media');
-const { createHomework } = require('./homework');
+const { createHomework, homeworkAssetIds } = require('./homework');
+const { describeHomeworkAsset } = require('./homework-attachment');
 const { createPublications } = require('./publications');
+const { createRecordShare } = require('./record-share');
 const { readToolSettings, isToolIcon, canViewToolIcon } = require('./tools');
 const { pageItems, requestsPage } = require('./pagination');
 const { listOrganizationOptions } = require('./admin-data');
+const { studentTeacherIds } = require('./student-teachers');
 const {
   createEnrollment, isActiveTeacher, linkedChildren, listLinksForStudent, contacts, parentLinkId, canReviewEnrollment, canManageFinance, canManageMealExpenses,
 } = require('./enrollment');
@@ -55,9 +58,10 @@ function parseCursor(cursor, type) {
   }
 }
 
-function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now, onError }) {
+function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now, onError, auditStudent = () => {} }) {
   const publicOrganization = { id: organization.id, name: organization.name };
   const media = createMedia({ storage: mediaStorage, db, organizationId: organization.id });
+  const shares = createRecordShare({ db, media, storage: mediaStorage, organizationId: organization.id, auditStudent });
   const enrollment = createEnrollment({ db, organization, qrCode, now });
   const homework = createHomework({ media, now });
   const publications = createPublications({ media, now });
@@ -89,13 +93,15 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
       const studentId = id ? documentId(id) : actor.students[0].student._id;
       const child = actor.students.find(({ student }) => student._id === studentId);
       if (!child) fail('FORBIDDEN', '只能查看已绑定孩子的资料');
+      auditStudent(child.student._id);
       return child.student;
     }
     staff(actor);
     const student = await getDocument(reader, collections.students, documentId(id));
-    if (!student?.active || student.teacherOpenid !== actor.openid) {
+    if (!student?.active || !studentTeacherIds(student).includes(actor.openid)) {
       fail('FORBIDDEN', '学生不存在或没有操作权限');
     }
+    auditStudent(student._id);
     return student;
   }
 
@@ -144,7 +150,7 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
 
     listStudents: async (actor, input) => {
       staff(actor);
-      const criteria = { active: true, teacherOpenid: actor.openid };
+      const criteria = { active: true, teacherOpenids: db.command.includes(actor.openid) };
       const students = await collectRecords(db.collection(collections.students).where(criteria).orderBy('_id', 'asc'));
       students.sort((left, right) => left.name.localeCompare(right.name, 'zh-CN') || left._id.localeCompare(right._id));
       const query = text(input.query, '学生姓名', 60).toLowerCase();
@@ -222,13 +228,19 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
       return { ...pagination, items: items.map(toOption), ...(selected ? { selected: toOption(selected) } : {}) };
     }),
 
-    resolveEnrollmentRequest: (actor, input) => enrollment.resolveRequest(input.requestId, input, actor.openid),
+    resolveEnrollmentRequest: async (actor, input) => {
+      const result = await enrollment.resolveRequest(input.requestId, input, actor.openid);
+      if (result.studentId) auditStudent(result.studentId);
+      return result;
+    },
 
     getDay: async (actor, input) => {
       member(actor);
       const student = await scopedStudent(db, actor, input.studentId);
       return homework.getDay(db, studentDetails(actor, student), input, {
         openid: actor.openid, canEditAssignments: actor.role === 'parent',
+        shareFeedback: actor.role === 'teacher' && input.includeShare === true
+          ? (feedback) => shares.issue('feedback', feedback._id) : null,
       });
     },
 
@@ -242,9 +254,9 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
       if (actor.role !== 'parent') fail('FORBIDDEN', '仅绑定家长可以上传作业');
       const date = day(input.date);
       const note = text(input.note, '作业说明', 2000);
-      const ids = assetIds(input.assetIds);
+      const ids = await homeworkAssetIds(db, input);
       const retry = requestId(input.requestId);
-      if (!note && !ids.length) fail('INVALID_INPUT', '请填写作业说明或添加照片');
+      if (!note && !ids.length) fail('INVALID_INPUT', '请填写作业说明或添加附件');
       return db.runTransaction(async (tx) => {
         const current = await actorFor(tx, actor.openid);
         if (current.role !== 'parent') fail('NOT_BOUND', '家长绑定已变更，请重新打开小程序');
@@ -265,8 +277,8 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
       if (assignment.archivedAt != null) fail('NOT_FOUND', '作业已撤回');
       const date = day(input.date);
       const note = text(input.note, '作业说明', 2000);
-      const ids = assetIds(input.assetIds);
-      if (!note && !ids.length) fail('INVALID_INPUT', '请填写作业说明或添加照片');
+      const ids = await homeworkAssetIds(tx, input, assignment.assetIds);
+      if (!note && !ids.length) fail('INVALID_INPUT', '请填写作业说明或添加附件');
       if (date === assignment.date && note === assignment.note && JSON.stringify(ids) === JSON.stringify(assignment.assetIds)) {
         return { id: assignment._id, date };
       }
@@ -292,14 +304,16 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
         const current = await actorFor(tx, actor.openid);
         staff(current);
         const student = await scopedStudent(tx, current, input.studentId);
-        return homework.saveFeedback(tx, student._id, input, current);
+        const result = await homework.saveFeedback(tx, student._id, input, current);
+        return input.includeShare === true ? { ...result, shareToken: shares.issue('feedback', result.id) } : result;
       });
     },
 
     getWeeklyMenu: async (actor, input) => {
       member(actor);
       const record = await publications.getMenu(db, input.weekStart);
-      return { menu: await publications.presentMenu(db, record, actor.openid) };
+      const menu = await publications.presentMenu(db, record, actor.openid);
+      return { menu: menu && input.includeShare === true ? { ...menu, shareToken: shares.issue('weeklyMenu', record._id) } : menu };
     },
 
     saveWeeklyMenu: async (actor, input) => {
@@ -332,7 +346,8 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
     getPost: async (actor, input) => {
       member(actor);
       const record = await publications.getPost(db, input.id);
-      return { post: await publications.presentPost(db, record, actor.openid) };
+      const post = await publications.presentPost(db, record, actor.openid);
+      return { post: input.includeShare === true ? { ...post, shareToken: shares.issue('post', record._id) } : post };
     },
 
     publishPost: async (actor, input) => {
@@ -380,26 +395,28 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
     });
   }
 
-  function upload(buffer, openid) {
+  function upload(buffer, openid, attachment) {
     return response('upload', async () => {
       trustedIdentity(openid);
       member(await actorFor(db, openid));
       const id = newId();
       const reference = { organizationId: organization.id, id };
-      const { mime } = await mediaStorage.write({ ...reference, buffer });
+      const metadata = attachment
+        ? await mediaStorage.writeHomeworkAttachment({ ...reference, buffer }, attachment)
+        : await mediaStorage.write({ ...reference, buffer });
       try {
         await db.runTransaction(async (tx) => {
           const current = await actorFor(tx, openid);
           member(current);
           await setDocument(tx, collections.uploads, id, {
-            ownerOpenid: current.openid, mime, state: 'ready', createdAt: now(),
+            ownerOpenid: current.openid, ...metadata, state: 'ready', createdAt: now(),
           });
         });
       } catch (error) {
         await mediaStorage.remove(reference).catch(() => {});
         throw error;
       }
-      return { id, url: media.sign(id, openid) };
+      return describeHomeworkAsset(id, media.sign(id, openid), metadata.attachment);
     });
   }
 
@@ -435,12 +452,16 @@ function createBusiness({ db, organization, qrCode, mediaStorage, now = Date.now
           if (photo.linkType === 'assignment' || photo.linkType === 'feedback') await scopedStudent(tx, actor, record.studentId);
         }
         const absolutePath = await mediaStorage.resolve({ organizationId: organization.id, id });
-        return { absolutePath, mime: photo.mime };
+        return { absolutePath, mime: photo.mime, ...photo.attachment };
       });
     });
   }
 
-  return { execute, upload, openMedia };
+  return {
+    execute, upload, openMedia,
+    readSharedRecord: (reference, token) => response('readSharedRecord', () => shares.read(reference, token)),
+    openSharedMedia: (reference, id) => response('openSharedMedia', () => shares.readAsset(reference, id)),
+  };
 }
 
 module.exports = { createBusiness };

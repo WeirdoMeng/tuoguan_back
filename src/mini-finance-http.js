@@ -107,8 +107,11 @@ function createMiniFinanceRouter({ store, mediaStorage, now }) {
     reply(res, await req.finance.updateStage(req.organization.id, req.params.stage, req.body, req.financeUsername)));
   router.get('/students', async (req, res) =>
     reply(res, await req.finance.listStudents(req.organization.id, req.query)));
-  router.get('/students/:student/history', async (req, res) =>
-    reply(res, await req.finance.listHistory(req.organization.id, req.params.student, req.query)));
+  router.get('/students/:student/history', async (req, res) => {
+    const result = await req.finance.listHistory(req.organization.id, req.params.student, req.query);
+    res.locals.auditStudentId = req.params.student;
+    return reply(res, result);
+  });
   router.get('/stages/:stage/bills', async (req, res) =>
     reply(res, await req.finance.listBills(req.organization.id, req.params.stage, req.query)));
   router.post('/stages/:stage/bills', json, async (req, res) =>

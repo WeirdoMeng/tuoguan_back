@@ -8,6 +8,43 @@ function feedbackId(studentId, date) {
   return recordId('day', studentId, date);
 }
 
+function splitHomeworkMedia(items) {
+  return {
+    media: items.filter(item => item.kind !== 'file'),
+    images: items.filter(item => !item.kind),
+    attachments: items.filter(item => item.kind),
+  };
+}
+
+async function homeworkAssetIds(reader, input, previous = []) {
+  if (input.mediaIds !== undefined) {
+    const visual = assetIds(input.mediaIds, '附件');
+    const files = assetIds(input.attachmentIds, '附件');
+    const ids = assetIds(visual.concat(files), '附件');
+    const uploads = await Promise.all(ids.map(id => getDocument(reader, collections.uploads, id)));
+    if (uploads.some((item, index) => item && (item.attachment?.kind === 'file') !== (index >= visual.length))) {
+      fail('INVALID_UPLOAD', '图片、视频或文件的类型不匹配。');
+    }
+    return ids;
+  }
+  const photos = assetIds(input.assetIds, '附件');
+  let attachments;
+  if (input.attachmentIds !== undefined) {
+    attachments = assetIds(input.attachmentIds, '附件');
+  } else {
+    // Older clients can still edit the photos or note without removing other attachments.
+    const saved = await Promise.all(previous.map(id => getDocument(reader, collections.uploads, id)));
+    attachments = previous.filter((id, index) => saved[index]?.attachment && !photos.includes(id));
+  }
+  const ids = assetIds(photos.concat(attachments), '附件');
+  if (!previous.length || !attachments.length) return ids;
+  // Older clients cannot express mixed order. Preserve it when their photo order is unchanged.
+  const kept = previous.filter(id => ids.includes(id));
+  const keptPhotos = kept.filter(id => photos.includes(id));
+  if (photos.filter(id => kept.includes(id)).some((id, index) => id !== keptPhotos[index])) return ids;
+  return kept.concat(ids.filter(id => !kept.includes(id)));
+}
+
 function createHomework({ media, now = Date.now }) {
   async function getDay(reader, student, input, photoContext) {
     const date = day(input.date);
@@ -29,19 +66,20 @@ function createHomework({ media, now = Date.now }) {
       ? await getDocument(reader, collections.days, feedbackId(student.id, date)) : null;
     const references = assignments.map(item => ({ type: 'assignment', id: item._id, ids: item.assetIds }));
     if (completion) references.push({ type: 'feedback', id: completion._id, ids: completion.assetIds });
-    const images = await media.read(references, photoContext.openid, { reader, imageUrl: photoContext.imageUrl });
+    const assets = await media.read(references, photoContext.openid, { reader, imageUrl: photoContext.imageUrl, includeAttachments: true });
     return {
       date,
       student,
       ...paging,
       ...(mode === 'summary' ? { hasAssignments } : {}),
       assignments: assignments.map((item, index) => ({
-        id: item._id, note: item.note, images: images[index], createdAt: item.createdAt,
+        id: item._id, note: item.note, ...splitHomeworkMedia(assets[index]), createdAt: item.createdAt,
         ...(photoContext.canEditAssignments && item.authorOpenid === photoContext.openid
           ? { canEdit: true, revision: item.revision ?? 0 } : {}),
       })),
       feedback: completion ? {
-        status: completion.status, note: completion.note, images: images[assignments.length], updatedAt: completion.updatedAt,
+        status: completion.status, note: completion.note, ...splitHomeworkMedia(assets[assignments.length]), updatedAt: completion.updatedAt,
+        ...(photoContext.shareFeedback ? { shareToken: photoContext.shareFeedback(completion) } : {}),
       } : null,
     };
   }
@@ -69,9 +107,9 @@ function createHomework({ media, now = Date.now }) {
     const date = day(input.date);
     if (input.status !== 'done' && input.status !== 'pending') fail('INVALID_INPUT', '请选择整体完成情况');
     const note = text(input.note, '老师反馈', 2000);
-    const ids = assetIds(input.assetIds);
     const id = feedbackId(studentId, date);
     const previous = await getDocument(tx, collections.days, id);
+    const ids = await homeworkAssetIds(tx, input, previous?.assetIds);
     await media.claim(tx, actor, ids, 'feedback', id);
     const updatedAt = now();
     const author = actor.adminUsername ? { authorAdminUsername: actor.adminUsername } : { authorOpenid: actor.openid };
@@ -85,4 +123,4 @@ function createHomework({ media, now = Date.now }) {
   return { getDay, listDates, saveFeedback };
 }
 
-module.exports = { createHomework, feedbackId };
+module.exports = { createHomework, feedbackId, homeworkAssetIds };

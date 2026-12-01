@@ -3,6 +3,7 @@
 const { randomBytes } = require('node:crypto');
 const { fail, text, phone, childFields, parentFields, documentId, inviteToken, inviteType, normalizedGrade } = require('./validation');
 const { pageItems, requestsPage } = require('./pagination');
+const { studentTeacherAssignment, studentTeacherIds } = require('./student-teachers');
 const {
   collections, getDocument, setDocument, updateDocument, collectRecords, recordId, newId,
 } = require('./business-database');
@@ -54,7 +55,7 @@ function newTeacherDraftId() {
 }
 
 async function activeTeacherIds(reader) {
-  const accounts = await collectRecords(reader.collection(collections.accounts).where({ role: 'teacher' }));
+  const accounts = await collectRecords(reader.collection(collections.accounts).where({ role: 'teacher' }).orderBy('_id', 'asc'));
   return accounts.filter(isActiveTeacher).map((account) => account._id);
 }
 
@@ -178,7 +179,7 @@ function createEnrollment({ db, organization, qrCode, now = Date.now }) {
     const time = now();
     const student = {
       _id: newId(), ...request.student, ...contacts(request.parent), active: true,
-      teacherOpenid: '', createdAt: time, updatedAt: time,
+      ...studentTeacherAssignment(await activeTeacherIds(tx)), createdAt: time, updatedAt: time,
     };
     await setDocument(tx, collections.students, student._id, student);
     return student;
@@ -200,15 +201,11 @@ function createEnrollment({ db, organization, qrCode, now = Date.now }) {
         parentOpenid: request.openid, studentId: student._id, ...contacts(request.parent), active: true,
         createdAt: previous?.createdAt || time, updatedAt: time, guardianConsentAt: request.guardianConsentAt,
       });
-      const assigned = typeof student.teacherOpenid === 'string' && student.teacherOpenid
-        ? await getDocument(tx, collections.accounts, student.teacherOpenid) : null;
-      if (!isActiveTeacher(assigned)) {
-        const teachers = await activeTeacherIds(tx);
-        if (teachers.length === 1) {
-          await updateDocument(tx, collections.students, student._id, { teacherOpenid: teachers[0], updatedAt: time });
-        } else if (student.teacherOpenid) {
-          await updateDocument(tx, collections.students, student._id, { teacherOpenid: null, updatedAt: time });
-        }
+      if (!Array.isArray(student.teacherOpenids)) {
+        const [legacyTeacher] = studentTeacherIds(student);
+        const assigned = legacyTeacher ? await getDocument(tx, collections.accounts, legacyTeacher) : null;
+        const enabled = isActiveTeacher(assigned) ? [legacyTeacher] : await activeTeacherIds(tx);
+        await updateDocument(tx, collections.students, student._id, { ...studentTeacherAssignment(enabled), updatedAt: time });
       }
     }
     const result = newRequest(request, 'active', { studentId: student._id });
@@ -547,5 +544,5 @@ function createEnrollment({ db, organization, qrCode, now = Date.now }) {
 
 module.exports = {
   createEnrollment, contacts, isActiveTeacher, isTeacherDraft, newTeacherDraftId, canReviewEnrollment, canManageFinance, canManageMealExpenses,
-  linkedChildren, listLinksForStudent, parentLinkId, isEnrollmentActionable,
+  linkedChildren, listLinksForStudent, parentLinkId, isEnrollmentActionable, activeTeacherIds,
 };

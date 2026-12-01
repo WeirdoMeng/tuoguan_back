@@ -104,13 +104,13 @@ function documentId(value) {
   return value;
 }
 
-function assetIds(value) {
+function assetIds(value, label = '照片') {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > 20) {
-    fail('INVALID_INPUT', '每条记录最多添加 20 张照片');
+    fail('INVALID_INPUT', label === '照片' ? '每条记录最多添加 20 张照片' : '每条记录最多添加 20 项附件');
   }
   const ids = value.map(documentId);
-  if (new Set(ids).size !== ids.length) fail('INVALID_INPUT', '照片重复');
+  if (new Set(ids).size !== ids.length) fail('INVALID_INPUT', label + '重复');
   return ids;
 }
 

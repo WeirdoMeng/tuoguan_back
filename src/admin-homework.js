@@ -3,6 +3,7 @@
 const { collections, getDocument, newId, setDocument } = require('./business-database');
 const { createHomework, feedbackId } = require('./homework');
 const { createMedia } = require('./media');
+const { describeHomeworkAsset } = require('./homework-attachment');
 const { day, documentId, fail } = require('./validation');
 
 function canEdit(student) {
@@ -29,6 +30,28 @@ function createAdminHomework({ store, mediaStorage, now = Date.now }) {
     });
   }
 
+  async function uploadAsset(organizationId, studentId, dateInput, buffer, username, attachment) {
+    let writtenAsset;
+    try {
+      return await withStudent(organizationId, studentId, true, async (tx, student) => {
+        const date = day(dateInput);
+        const id = newId();
+        const reference = { organizationId, id };
+        const metadata = attachment
+          ? await mediaStorage.writeHomeworkAttachment({ ...reference, buffer }, attachment)
+          : await mediaStorage.write({ ...reference, buffer });
+        writtenAsset = reference;
+        await setDocument(tx, collections.uploads, id, {
+          ...metadata, state: 'ready', createdAt: now(), adminUpload: { username, feedbackId: feedbackId(student._id, date) },
+        });
+        return describeHomeworkAsset(id, photoUrl(organizationId, studentId, date, id), metadata.attachment);
+      });
+    } catch (error) {
+      if (writtenAsset) await mediaStorage.remove(writtenAsset).catch(() => {});
+      throw error;
+    }
+  }
+
   return {
     listDates: (organizationId, studentId, input) => withStudent(organizationId, studentId, false, (tx, student, homework) =>
       homework.listDates(tx, student._id, input)),
@@ -47,25 +70,7 @@ function createAdminHomework({ store, mediaStorage, now = Date.now }) {
       withStudent(organizationId, studentId, true, (tx, student, homework) =>
         homework.saveFeedback(tx, student._id, input || {}, { adminUsername })),
 
-    async uploadPhoto(organizationId, studentId, dateInput, buffer, username) {
-      let writtenPhoto;
-      try {
-        return await withStudent(organizationId, studentId, true, async (tx, student) => {
-          const date = day(dateInput);
-          const id = newId();
-          const reference = { organizationId, id };
-          const { mime } = await mediaStorage.write({ ...reference, buffer });
-          writtenPhoto = reference;
-          await setDocument(tx, collections.uploads, id, {
-            mime, state: 'ready', createdAt: now(), adminUpload: { username, feedbackId: feedbackId(student._id, date) },
-          });
-          return { id, url: photoUrl(organizationId, studentId, date, id) };
-        });
-      } catch (error) {
-        if (writtenPhoto) await mediaStorage.remove(writtenPhoto).catch(() => {});
-        throw error;
-      }
-    },
+    uploadAsset,
 
     openPhoto: (organizationId, studentId, dateInput, id, username) =>
       withStudent(organizationId, studentId, false, async (tx, student) => {
@@ -83,7 +88,7 @@ function createAdminHomework({ store, mediaStorage, now = Date.now }) {
             || photo.adminUpload?.feedbackId !== feedbackId(student._id, date)) {
           fail('NOT_FOUND', '照片不存在');
         }
-        return { absolutePath: await mediaStorage.resolve({ organizationId, id }), mime: photo.mime };
+        return { absolutePath: await mediaStorage.resolve({ organizationId, id }), mime: photo.mime, ...photo.attachment };
       }),
   };
 }

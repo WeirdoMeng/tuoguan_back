@@ -1,6 +1,6 @@
 'use strict';
 
-const { randomBytes } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
 const { mkdir, readFile, writeFile } = require('node:fs/promises');
 const { join } = require('node:path');
 const express = require('express');
@@ -12,6 +12,8 @@ const { createPhotoSolvingSettings } = require('../src/photo-solving-settings');
 const { createToolMembershipSettings } = require('../src/tool-membership-settings');
 const { loadEnv, toolMembershipConfig } = require('../src/config');
 const { registrationQrConfig } = require('./local-registration-qr');
+const { createSecurityLog } = require('../src/security-log');
+const { createSecurityLogQuery } = require('../src/security-log-query');
 
 const directory = join(__dirname, '..', 'data', 'dev');
 const credentialsPath = join(directory, 'admin-login.txt');
@@ -34,17 +36,21 @@ async function main() {
   const environment = loadEnv();
   const qrConfig = registrationQrConfig(environment);
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  const passwordHash = await hashAdminPassword(await localPassword());
+  const initialPassword = await localPassword();
+  const passwordHash = await hashAdminPassword(initialPassword);
   const store = openStore({ filename: join(directory, 'tuoguan.sqlite') });
   const mediaStorage = createMediaStorage({
     directory: join(directory, 'media'), publicOrigin: 'http://127.0.0.1:3001', secret: randomBytes(32),
   });
   const app = express();
+  const logDirectory = join(directory, 'security-logs');
+  const logKey = createHash('sha256').update('mmw local audit log\0').update(initialPassword).digest();
   app.disable('x-powered-by');
   app.use((req, res, next) => {
     if (req.get('host') !== '127.0.0.1:3001') return res.sendStatus(421);
     next();
   });
+  app.use(createSecurityLog({ directory: logDirectory, key: logKey, publicOrigin: 'http://127.0.0.1:3001' }));
   app.use('/admin-api', createAdminRouter({
     store, username: 'admin', passwordHash, secure: false, mediaStorage,
     photoSolvingSettings: createPhotoSolvingSettings(directory),
@@ -52,6 +58,8 @@ async function main() {
       ...toolMembershipConfig(environment), paymentDisabled: true,
     }),
     ...qrConfig,
+    securityLogQuery: createSecurityLogQuery({ directory: logDirectory, key: logKey }),
+    securityLogKey: logKey,
     origins: ['http://127.0.0.1:5173', 'http://localhost:5173'],
   }));
   const server = app.listen(3001, '127.0.0.1', () => {

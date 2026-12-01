@@ -12,6 +12,8 @@ const { createPhotoSolving } = require('./photo-solving');
 const { createPhotoSolvingSettings } = require('./photo-solving-settings');
 const { createToolMembership, reconciliationInterval } = require('./tool-membership');
 const { createToolMembershipSettings } = require('./tool-membership-settings');
+const { createSecurityLog } = require('./security-log');
+const { createSecurityLogQuery } = require('./security-log-query');
 
 async function main() {
   const environment = loadEnv();
@@ -32,6 +34,14 @@ async function main() {
     const code = typeof error?.code === 'string' && /^[A-Z0-9_]{1,70}$/.test(error.code) ? error.code : 'INTERNAL';
     console.error('请求处理失败', code);
   }
+  const securityLogDirectory = path.join(config.directory, 'security-logs');
+  const securityLog = createSecurityLog({
+    directory: securityLogDirectory,
+    key: config.ticketKey,
+    publicOrigin: config.publicOrigin,
+    trustProxyMetadata: environment.SECURITY_TRUST_PROXY_METADATA === '1',
+    onError,
+  });
   const toolMembership = createToolMembership({ store, wechat, readConfig: toolMembershipSettings.read, onError });
   const adminRouter = environment.ADMIN_USERNAME || environment.ADMIN_PASSWORD_HASH
     ? createAdminRouter({
@@ -43,13 +53,15 @@ async function main() {
       photoSolvingSettings,
       toolMembershipSettings,
       toolMembership,
+      securityLogQuery: createSecurityLogQuery({ directory: securityLogDirectory, key: config.ticketKey }),
+      securityLogKey: config.ticketKey,
       secure: config.publicOrigin.startsWith('https:'),
       origins: [config.publicOrigin],
     })
     : undefined;
   const adminWebDirectory = environment.ADMIN_WEB_DIR ? path.resolve(environment.ADMIN_WEB_DIR) : undefined;
   const app = createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirectory, photoSolving,
-    readMembershipConfig: toolMembershipSettings.read, toolMembership, onError });
+    readMembershipConfig: toolMembershipSettings.read, toolMembership, securityLog, onError });
   const server = app.listen(config.port, config.host, () => {
     console.log(`托管服务已启动，监听 ${config.host}:${config.port}`);
   });

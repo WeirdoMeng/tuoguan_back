@@ -18,6 +18,9 @@ const { handwritingEraseKey } = require('./tools');
 const { createToolAccess, checkToolOrganization, publicToolAudience } = require('./tool-access');
 const { createToolMembership } = require('./tool-membership');
 const { createMembershipNotification } = require('./tool-membership-notification');
+const { maxVideoBytes, applyAttachmentHeaders } = require('./homework-attachment');
+const { sendHomeworkPoster } = require('./homework-video-poster');
+const { parseRecordShare, invalidShare, shareUnavailable } = require('./record-share');
 
 const invalidInvite = { code: 'INVITE_INVALID', message: '二维码无效或已失效，请重新获取。' };
 const authRequired = { code: 'UNAUTHENTICATED', message: '登录已失效，请重新打开小程序。' };
@@ -48,6 +51,7 @@ function reply(res, result) {
     NOT_BOUND: 403,
     ORG_CHANGED: 409,
     NOT_FOUND: 404,
+    SHARED_RECORD_UNAVAILABLE: 404,
     INVITE_INVALID: 404,
     ALREADY_BOUND: 409,
     CONFLICT: 409,
@@ -80,6 +84,7 @@ function reply(res, result) {
     HANDWRITING_RECOGNIZE_TIMEOUT: 504,
     HANDWRITING_RECOGNIZE_RATE_LIMITED: 429,
     IMAGE_TOO_LARGE: 413,
+    INPUT_TOO_LARGE: 413,
     INTERNAL: 500,
   }[result.error.code] || 400;
   return reject(res, status, result.error);
@@ -113,7 +118,7 @@ function limitAttempts({ limit, windowMs, now, identify }) {
 }
 
 function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirectory, photoSolving,
-  membershipConfig, readMembershipConfig, toolMembership, now = Date.now, onError = () => {} }) {
+  membershipConfig, readMembershipConfig, toolMembership, securityLog, now = Date.now, onError = () => {} }) {
   const app = express();
   const parseJson = express.json({ limit: '40kb' });
   const membership = toolMembership ?? createToolMembership({
@@ -134,18 +139,20 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
   app.disable('x-powered-by');
   app.disable('etag');
   app.set('trust proxy', 'loopback');
+  if (securityLog) app.use(securityLog);
   app.use((_req, res, next) => {
     res.set({ 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
     next();
   });
 
-  const businessFor = (organization) => createBusiness({
+  const businessFor = (organization, res) => createBusiness({
     organization,
     db: store.scope(organization.id),
     qrCode: wechat.qrCode,
     mediaStorage,
     now,
     onError,
+    auditStudent: res ? id => { res.locals.auditStudentId = id; } : undefined,
   });
 
   async function requireAuth(req, res, next) {
@@ -162,6 +169,7 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
     const organization = await store.findOrganization(req.auth.organizationId);
     if (!organization) return reject(res, 403, notBound);
     req.organization = organization;
+    res.locals.auditOrganizationId = organization.id;
     next();
   }
 
@@ -189,6 +197,22 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
 
   app.get('/healthz', (_req, res) => success(res, { status: 'ready' }));
 
+  async function sharedRecordContext(token) {
+    const reference = parseRecordShare(mediaStorage, token);
+    if (!reference) return { error: invalidShare };
+    const organization = await store.findOrganization(reference.organizationId);
+    return organization ? { reference, organization } : { error: shareUnavailable };
+  }
+
+  app.post('/api/v1/shared-records/read', parseJson, async (req, res) => {
+    const token = req.body?.token;
+    const context = await sharedRecordContext(token);
+    if (context.error) return reject(res, 404, context.error);
+    const result = await businessFor(context.organization, res).readSharedRecord(context.reference, token);
+    if (result.ok) res.locals.auditOrganizationId = context.organization.id;
+    return reply(res, result);
+  });
+
   app.post('/api/v1/session', limitAttempts({ limit: 25, windowMs: 60000, now, identify: (req) => req.ip }), parseJson, async (req, res) => {
     const code = req.body?.code;
     if (typeof code !== 'string' || !/^[A-Za-z0-9_-]{6,128}$/.test(code)) return reject(res, 400, invalidInput);
@@ -203,6 +227,7 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
       throw error;
     }
     const { token, session } = await store.createSession(openid);
+    req.auth = session;
     if (typeof req.body.organizationId === 'string' && organizationPattern.test(req.body.organizationId)) {
       await store.setSessionOrganization(session.id, req.body.organizationId);
     }
@@ -240,6 +265,7 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
       if (!selected) return reject(res, 403, { code: 'FORBIDDEN', message: '你没有查看此机构的权限。' });
       const organization = await store.findOrganization(selected.organizationId);
       if (!organization) return reject(res, 403, notBound);
+      res.locals.auditOrganizationId = organization.id;
       return reply(res, await businessFor(organization).execute({ action: 'getSession' }, auth.openid));
     }
     if (input.action === 'inviteInspect' || input.action === 'inviteAccept') return reject(res, 404, invalidInvite);
@@ -258,6 +284,7 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
       if (!organization) return reject(res, 404, { code: 'NOT_FOUND', message: '申请不存在。' });
       const result = await businessFor(organization).execute(input, auth.openid);
       if (result.ok && !await store.setSessionOrganization(auth.id, organization.id)) return reject(res, 403, notBound);
+      if (result.ok) res.locals.auditOrganizationId = organization.id;
       return reply(res, result);
     }
     if (input.action === 'enrollmentInspect' || input.action === 'enrollmentSubmit') {
@@ -273,10 +300,11 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
       if (result.ok && result.data.status === 'active' && !await store.setSessionOrganization(auth.id, organization.id)) {
         return reject(res, 403, notBound);
       }
+      if (result.ok) res.locals.auditOrganizationId = organization.id;
       return reply(res, result);
     }
     return assertOrganization(req, res, next);
-  }, async (req, res) => reply(res, await businessFor(req.organization).execute(req.body, req.auth.openid)));
+  }, async (req, res) => reply(res, await businessFor(req.organization, res).execute(req.body, req.auth.openid)));
 
   app.use('/api/v1/finance', requireAuth, assertOrganization, createMiniFinanceRouter({ store, mediaStorage, now }));
   app.use('/api/v1/meal-expenses', requireAuth, assertOrganization,
@@ -409,23 +437,61 @@ function createHttpApp({ store, wechat, mediaStorage, adminRouter, adminWebDirec
       return reply(res, await businessFor(req.organization).upload(req.file.buffer, req.auth.openid));
     });
 
+  const uploadHomeworkAttachment = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: maxVideoBytes + 1, files: 1, fields: 2, fieldSize: 2048, parts: 4 },
+  }).single('file');
+
+  app.post('/api/v1/homework/attachments', requireAuth, assertOrganization,
+    limitAttempts({ limit: 45, windowMs: 60000, now, identify: req => req.auth.openid }),
+    (req, res, next) => uploadHomeworkAttachment(req, res, error => {
+      if (error?.code === 'LIMIT_FILE_SIZE') {
+        return reject(res, 413, { code: 'INPUT_TOO_LARGE', message: '单个视频请控制在 30 MB 以内，文档请控制在 20 MB 以内。' });
+      }
+      if (error instanceof multer.MulterError) {
+        return reject(res, 400, { code: 'INVALID_UPLOAD', message: '附件上传格式有误。' });
+      }
+      return next(error);
+    }),
+    async (req, res) => {
+      if (!req.file) return reject(res, 400, { code: 'INVALID_UPLOAD', message: '请选择要上传的视频或文档。' });
+      const { kind, name } = req.body || {};
+      return reply(res, await businessFor(req.organization).upload(req.file.buffer, req.auth.openid, { kind, name }));
+    });
+
+  function sendMedia(res, next, asset) {
+    applyAttachmentHeaders(res, asset);
+    return res.sendFile(asset.absolutePath, { cacheControl: false, acceptRanges: asset.kind === 'video', lastModified: false }, (error) => {
+      if (error) next(error);
+    });
+  }
+
+  app.get('/api/v1/media/shared/:token/:id', async (req, res, next) => {
+    const context = await sharedRecordContext(req.params.token);
+    if (context.error) return reject(res, 404, context.error);
+    const result = await businessFor(context.organization, res).openSharedMedia(context.reference, req.params.id);
+    if (!result.ok) return reply(res, result);
+    res.locals.auditOrganizationId = context.organization.id;
+    if (req.query.poster === '1') return sendHomeworkPoster(res, result.data);
+    return sendMedia(res, next, result.data);
+  });
+
   app.get('/api/v1/media/:ticket', async (req, res, next) => {
     const ticket = mediaStorage.parseTicket(req.params.ticket);
-    if (!ticket) return reject(res, 404, { code: 'NOT_FOUND', message: '图片链接已失效。' });
+    if (!ticket) return reject(res, 404, { code: 'NOT_FOUND', message: '媒体链接已失效。' });
     let asset;
     if (ticket.organizationId === publicToolAudience) {
       asset = await toolAccess.readPublicIcon(ticket);
     } else {
       const organization = await store.findOrganization(ticket.organizationId);
-      if (!organization) return reject(res, 404, { code: 'NOT_FOUND', message: '图片链接已失效。' });
-      const result = await businessFor(organization).openMedia(ticket.id, ticket.openid);
-      if (!result.ok) return reject(res, 404, { code: 'NOT_FOUND', message: '图片链接已失效。' });
+      if (!organization) return reject(res, 404, { code: 'NOT_FOUND', message: '媒体链接已失效。' });
+      const result = await businessFor(organization, res).openMedia(ticket.id, ticket.openid);
+      if (!result.ok) return reject(res, 404, { code: 'NOT_FOUND', message: '媒体链接已失效。' });
+      res.locals.auditOrganizationId = organization.id;
       asset = result.data;
     }
-    res.type(asset.mime);
-    return res.sendFile(asset.absolutePath, { cacheControl: false, acceptRanges: false, lastModified: false }, (error) => {
-      if (error) next(error);
-    });
+    if (req.query.poster === '1') return sendHomeworkPoster(res, asset);
+    return sendMedia(res, next, asset);
   });
 
   if (adminRouter) {

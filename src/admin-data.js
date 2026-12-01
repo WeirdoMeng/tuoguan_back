@@ -2,8 +2,9 @@
 
 const { collections, collectRecords, getDocument, newId, setDocument, updateDocument } = require('./business-database');
 const {
-  contacts, createEnrollment, isActiveTeacher, isEnrollmentActionable, isTeacherDraft, listLinksForStudent, newTeacherDraftId,
+  contacts, createEnrollment, isActiveTeacher, isEnrollmentActionable, isTeacherDraft, listLinksForStudent, newTeacherDraftId, activeTeacherIds,
 } = require('./enrollment');
+const { studentTeacherAssignment, studentTeacherIds } = require('./student-teachers');
 const { documentId, fail, parentFields, phone, studentFields, text } = require('./validation');
 const { pageItems } = require('./pagination');
 const { openidPattern } = require('./wechat');
@@ -86,9 +87,10 @@ function boundContact(bindingId, record) {
   return { bindingId, ...contacts(record) };
 }
 
-function studentView(record, teacher, boundParentContacts = []) {
+function studentView(record, teachers = [], boundParentContacts = []) {
   const status = studentStatus(record);
-  const assignedTeacher = status !== 'archived' && teacher?.active ? teacher : null;
+  const assigned = status === 'archived' ? [] : teachers.filter(teacher => teacher?.active)
+    .map(({ openid, name }) => ({ openid, name }));
   return {
     id: record._id,
     name: record.name || '',
@@ -96,9 +98,11 @@ function studentView(record, teacher, boundParentContacts = []) {
     school: record.school || '',
     grade: record.grade || '',
     ...contacts(record),
-    teacherOpenid: assignedTeacher?.openid || '',
-    teacherName: assignedTeacher?.name || '',
-    assignmentStatus: assignedTeacher ? 'assigned' : 'unassigned',
+    teacherOpenid: assigned[0]?.openid || '',
+    teacherName: assigned[0]?.name || '',
+    teacherOpenids: assigned.map(teacher => teacher.openid),
+    teachers: assigned,
+    assignmentStatus: assigned.length ? 'assigned' : 'unassigned',
     active: status === 'active',
     status,
     boundParentCount: boundParentContacts.length,
@@ -152,7 +156,7 @@ function organizationRecordPage(detail, kind, input) {
     if (teacherMode) return matchesSearch([item.name, item.phone, item.openid], search);
     if (!archiveMode) {
       if (assignment && assignment !== 'all' && item.assignmentStatus !== assignment) return false;
-      if (teacherFilter && (teacherFilter === 'unassigned' ? Boolean(item.teacherOpenid) : item.teacherOpenid !== teacherFilter)) {
+      if (teacherFilter && (teacherFilter === 'unassigned' ? item.teacherOpenids.length : !item.teacherOpenids.includes(teacherFilter))) {
         return false;
       }
     }
@@ -204,19 +208,23 @@ function createAdminData(store, { now = Date.now, qrCode } = {}) {
     return account?.role === 'teacher' ? teacherView(account) : null;
   }
 
-  async function teacherForAssignment(tx, id) {
-    if (!id) return null;
-    const teacher = await lookupTeacher(tx, id);
-    if (!teacher?.active) fail('INVALID_INPUT', '请选择本机构已启用的老师');
-    return teacher;
+  function assignmentInput(data) {
+    if (Object.hasOwn(data, 'teacherOpenids')) {
+      if (!Array.isArray(data.teacherOpenids)) fail('INVALID_INPUT', '请选择负责老师名单');
+      return [...new Set(data.teacherOpenids.map(id => openid(id, '负责老师 OpenID')))];
+    }
+    if (!Object.hasOwn(data, 'teacherOpenid')) return null;
+    return data.teacherOpenid === null || data.teacherOpenid === '' ? [] : [openid(data.teacherOpenid, '负责老师 OpenID')];
   }
 
-  function teacherIdFrom(value) {
-    return value === null || value === '' ? null : openid(value, '负责老师 OpenID');
+  async function assignedTeachers(tx, ids, validate = false) {
+    const teachers = await Promise.all(ids.map(id => lookupTeacher(tx, id)));
+    if (validate && teachers.some(teacher => !teacher?.active)) fail('INVALID_INPUT', '请选择本机构已启用的老师');
+    return teachers;
   }
 
   function studentsForTeacher(tx, teacherOpenid) {
-    return tx.collection(collections.students).where({ teacherOpenid }).orderBy('_id', 'asc');
+    return tx.collection(collections.students).where({ teacherOpenids: tx.command.includes(teacherOpenid) }).orderBy('_id', 'asc');
   }
 
   function parentLinks(tx, criteria = {}) {
@@ -311,9 +319,11 @@ function createAdminData(store, { now = Date.now, qrCode } = {}) {
         }
 
         const students = records.map((record) => {
-          const teacher = teachersById.get(record.teacherOpenid);
-          if (teacher?.active && record.active === true) teacher.studentCount++;
-          return studentView(record, teacher, contactsByStudent.get(record._id));
+          const teachers = studentTeacherIds(record).map(id => teachersById.get(id));
+          if (record.active === true && studentStatus(record) !== 'archived') {
+            for (const teacher of teachers) if (teacher?.active) teacher.studentCount++;
+          }
+          return studentView(record, teachers, contactsByStudent.get(record._id));
         }).sort(compareNames);
         const parents = [...parentsById.values()].map(({ updatedAt, enabled, hasCurrentContact, contact, ...parent }) =>
           ({ ...parent, ...contact })).sort((left, right) =>
@@ -330,11 +340,11 @@ function createAdminData(store, { now = Date.now, qrCode } = {}) {
       const { organization, teachers, students, parents, requests } = await this.getOrganization(id, { requestCandidates: false });
       return {
         organization,
-        teachers: teachers.filter(({ active }) => active).map(({ openid, name, active }) => ({ openid, name, active })),
+        teachers: teachers.filter(({ active }) => active).map(({ openid, name, phone, active }) => ({ openid, name, phone, active })),
         counts: {
           ...personnelCounts({ teachers, students, parents }),
           requests: requests.filter(({ status }) => isEnrollmentActionable(status)).length,
-          unassigned: students.filter(({ active, teacherOpenid }) => active && !teacherOpenid).length,
+          unassigned: students.filter(({ active, teacherOpenids }) => active && !teacherOpenids.length).length,
         },
       };
     },
@@ -413,14 +423,17 @@ function createAdminData(store, { now = Date.now, qrCode } = {}) {
         };
         const assigned = await collectRecords(studentsForTeacher(tx, accountId));
         await updateDocument(tx, collections.accounts, accountId, patch);
+        let unassignedCount = 0;
         if (!active) {
           for (const student of assigned) {
-            await updateDocument(tx, collections.students, student._id, { teacherOpenid: null, updatedAt });
+            const remaining = studentTeacherIds(student).filter(id => id !== accountId);
+            await updateDocument(tx, collections.students, student._id, { ...studentTeacherAssignment(remaining), updatedAt });
+            if (!remaining.length) unassignedCount++;
           }
         }
         return {
           teacher: teacherView({ ...previous, ...patch }, active ? assigned.filter((student) => student.active).length : 0),
-          unassignedCount: active ? 0 : assigned.length,
+          unassignedCount,
         };
       });
     },
@@ -430,27 +443,24 @@ function createAdminData(store, { now = Date.now, qrCode } = {}) {
       const profile = studentFields(data);
       const active = activeValue(data, true);
       const studentId = newId();
+      const selection = assignmentInput(data);
       return inOrganization(id, async (tx) => {
-        let teacher;
-        if (Object.hasOwn(data, 'teacherOpenid')) {
-          teacher = await teacherForAssignment(tx, teacherIdFrom(data.teacherOpenid));
-        } else {
-          const enabled = (await teacherList(tx)).filter((account) => teacherStatus(account) === 'active');
-          teacher = enabled.length === 1 ? teacherView(enabled[0]) : null;
-        }
+        const ids = selection ?? await activeTeacherIds(tx);
+        const teachers = await assignedTeachers(tx, ids, selection !== null);
         const createdAt = now();
         const record = {
-          ...profile, teacherOpenid: teacher?.openid || null, active, createdAt, updatedAt: createdAt,
+          ...profile, ...studentTeacherAssignment(ids), active, createdAt, updatedAt: createdAt,
           ...(active ? {} : { removedAt: createdAt }),
         };
         await setDocument(tx, collections.students, studentId, record);
-        return { student: studentView({ ...record, _id: studentId }, teacher) };
+        return { student: studentView({ ...record, _id: studentId }, teachers) };
       });
     },
 
     async updateStudent(id, studentId, input) {
       studentId = documentId(studentId);
       const data = form(input);
+      const selection = assignmentInput(data);
       return inOrganization(id, async (tx) => {
         const previous = await getDocument(tx, collections.students, studentId);
         if (!previous) fail('NOT_FOUND', '学生不存在');
@@ -458,11 +468,9 @@ function createAdminData(store, { now = Date.now, qrCode } = {}) {
         const changes = Object.fromEntries(profileKeys.filter((key) => Object.hasOwn(data, key)).map((key) => [key, data[key]]));
         const profile = Object.keys(changes).length ? studentFields(changes, previous) : {};
         const active = activeValue(data, previous.active === true);
-        const teacher = Object.hasOwn(data, 'teacherOpenid')
-          ? await teacherForAssignment(tx, teacherIdFrom(data.teacherOpenid)) : await lookupTeacher(tx, previous.teacherOpenid);
+        const teachers = await assignedTeachers(tx, selection ?? studentTeacherIds(previous), selection !== null);
         const updatedAt = now();
-        const patch = { ...profile, active, updatedAt };
-        if (Object.hasOwn(data, 'teacherOpenid')) patch.teacherOpenid = teacher?.openid || null;
+        const patch = { ...profile, active, updatedAt, ...(selection === null ? {} : studentTeacherAssignment(selection)) };
         if (active !== (previous.active === true)) patch.removedAt = active ? null : updatedAt;
         const parents = await listLinksForStudent(tx, studentId);
         const edits = data.boundParentContacts === undefined ? [] : data.boundParentContacts;
@@ -479,7 +487,7 @@ function createAdminData(store, { now = Date.now, qrCode } = {}) {
           await updateDocument(tx, collections.parentLinks, bindingId, { ...details, updatedAt });
         }
         await updateDocument(tx, collections.students, studentId, patch);
-        return { student: studentView({ ...previous, ...patch }, teacher, parents.map(parent =>
+        return { student: studentView({ ...previous, ...patch }, teachers, parents.map(parent =>
           boundContact(parent.bindingId, { ...parent, ...contactEdits.get(parent.bindingId) }))) };
       });
     },
@@ -504,14 +512,15 @@ function createAdminData(store, { now = Date.now, qrCode } = {}) {
       const data = form(input);
       if (!Array.isArray(data.studentIds) || !data.studentIds.length) fail('INVALID_INPUT', '请选择需要分配的学生');
       const studentIds = [...new Set(data.studentIds.map(documentId))];
-      const teacherId = teacherIdFrom(data.teacherOpenid);
+      const selection = assignmentInput(data);
+      if (selection === null) fail('INVALID_INPUT', '请选择负责老师名单');
       return inOrganization(id, async (tx) => {
-        const teacher = await teacherForAssignment(tx, teacherId);
+        await assignedTeachers(tx, selection, true);
         const updatedAt = now();
         for (const studentId of studentIds) {
           const student = await getDocument(tx, collections.students, studentId);
           if (!student?.active) fail('NOT_FOUND', '所选学生已停用或不存在，请刷新后重试');
-          await updateDocument(tx, collections.students, studentId, { teacherOpenid: teacher?.openid || null, updatedAt });
+          await updateDocument(tx, collections.students, studentId, { ...studentTeacherAssignment(selection), updatedAt });
         }
         return { updatedCount: studentIds.length };
       });

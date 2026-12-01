@@ -6,6 +6,8 @@ const { createAdminAccounts } = require('./admin-accounts');
 const { createAdminData } = require('./admin-data');
 const { createAdminAuth } = require('./admin-auth');
 const { createAdminHomework } = require('./admin-homework');
+const { maxVideoBytes, applyAttachmentHeaders } = require('./homework-attachment');
+const { sendHomeworkPoster } = require('./homework-video-poster');
 const { createFinanceRouter } = require('./admin-finance-http');
 const { createMealContentRouter } = require('./admin-meals-content');
 const { createMealExpenseRouter } = require('./admin-meal-expenses');
@@ -14,13 +16,14 @@ const { createAdminTools, maxToolIconBytes } = require('./tools');
 const { personnelMenuKey, financeMenuKey, mealsMenuKey } = require('./admin-menus');
 const { BusinessError, fail, text } = require('./validation');
 const { pageItems, requestsPage } = require('./pagination');
+const { createSecurityLogSubjects } = require('./security-log-subjects');
 
 const cookieName = 'tuoguan_admin_session';
 const scopes = ['/organizations/:id/teachers', '/organizations/:id/students'];
 const statuses = {
   FORBIDDEN: 403, NOT_FOUND: 404, ALREADY_EXISTS: 409, ORGANIZATION_EXISTS: 409, CONFLICT: 409,
   QR_AUTH_REQUIRED: 409, QR_GENERATION_FAILED: 502, WECHAT_UNAVAILABLE: 502, QR_NOT_CONFIGURED: 503, MENU_CHANGED: 409,
-  IMAGE_TOO_LARGE: 413, UNAUTHENTICATED: 401, RATE_LIMITED: 429,
+  IMAGE_TOO_LARGE: 413, INPUT_TOO_LARGE: 413, UNAUTHENTICATED: 401, RATE_LIMITED: 429,
   STORY_MEDIA_TOO_LARGE: 413,
   PHOTO_SOLVING_STORAGE: 500, TOOL_MEMBERSHIP_STORAGE: 500,
   PAYMENT_UNAVAILABLE: 503, PAYMENT_UPSTREAM: 502, PAYMENT_ORDER_MISMATCH: 409,
@@ -41,11 +44,12 @@ function failure(res, status, code, message) {
 
 function createAdminRouter({
   store, username, passwordHash, secure, origins, qrCode, qrMode = 'wechat', mediaStorage, photoSolvingSettings,
-  toolMembershipSettings, toolMembership, now = Date.now,
+  toolMembershipSettings, toolMembership, securityLogQuery, securityLogKey, now = Date.now,
 }) {
   const router = express.Router();
   const allowedOrigins = new Set(origins);
   const auth = createAdminAuth({ store, username, passwordHash, now });
+  const logSubjects = securityLogKey && createSecurityLogSubjects({ store, key: securityLogKey, platformUsername: auth.username });
   const accounts = createAdminAccounts(store, auth.username);
   const data = createAdminData(store, { now, qrCode });
   const homework = createAdminHomework({ store, mediaStorage, now });
@@ -55,6 +59,10 @@ function createAdminRouter({
   const toolSettingsJson = express.json({ limit: '512kb' });
   const uploadPhoto = multer({
     storage: multer.memoryStorage(), limits: { fileSize: 8 * 1024 * 1024 + 1, files: 1, fields: 0, parts: 2 },
+  }).single('file');
+  const uploadAttachment = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: maxVideoBytes + 1, files: 1, fields: 2, fieldSize: 2048, parts: 4 },
   }).single('file');
   const uploadToolIcon = multer({
     storage: multer.memoryStorage(), limits: { fileSize: maxToolIconBytes + 1, files: 1, fields: 0, parts: 2 },
@@ -77,6 +85,7 @@ function createAdminRouter({
     if (!login) return failure(res, 401, 'UNAUTHENTICATED', '账号或密码不正确。');
     const existing = tokenFrom(req);
     if (existing) auth.logout(existing);
+    req.admin = login.actor;
     res.cookie(cookieName, login.token, { ...cookie, maxAge: auth.sessionLifetime });
     return success(res, login.actor);
   });
@@ -91,6 +100,27 @@ function createAdminRouter({
     if (req.admin.role !== 'platform') return failure(res, 403, 'FORBIDDEN', '此操作仅向超级管理员开放。');
     next();
   }
+
+  router.get('/security-logs', platformOnly, async (req, res) => {
+    if (!securityLogQuery) return failure(res, 503, 'LOGS_UNAVAILABLE', '当前环境未启用审计日志查询。');
+    const connection = new AbortController();
+    const abort = () => connection.abort();
+    res.once('close', abort);
+    try {
+      const result = await securityLogQuery(req.query, AbortSignal.any([connection.signal, AbortSignal.timeout(8000)]));
+      if (logSubjects) result.items = await logSubjects.summarize(result.items);
+      res.locals.auditReadPolling = req.query.live === '1';
+      return success(res, result);
+    } catch (error) {
+      if (!res.destroyed) throw error;
+    } finally {
+      res.removeListener('close', abort);
+    }
+  });
+  router.get('/security-logs/subjects', platformOnly, async (req, res) => {
+    if (!logSubjects) return failure(res, 503, 'LOGS_UNAVAILABLE', '当前环境未启用日志身份查询。');
+    return success(res, await logSubjects.lookup(req.query));
+  });
 
   const catalogPath = '/tools/catalog';
   router.use('/stories', platformOnly, createAdminStoryRouter({ store, mediaStorage }));
@@ -141,6 +171,12 @@ function createAdminRouter({
     if (req.admin.role !== 'platform' && !req.admin.organizationIds.includes(req.params.id)) {
       return failure(res, 403, 'FORBIDDEN', '该账号没有此机构的管理权限。');
     }
+    res.locals.auditOrganizationId = req.params.id;
+    next();
+  });
+  router.param('student', (_req, res, next, id) => {
+    // The audit logger includes route subjects only after a successful management response.
+    res.locals.auditStudentId = id;
     next();
   });
   router.use('/organizations/:id/finance', (req, res, next) => {
@@ -215,7 +251,11 @@ function createAdminRouter({
     const selected = items.find(({ id }) => id === req.query.include);
     return success(res, { ...page, ...(selected ? { selected } : {}) });
   });
-  router.post('/organizations', platformOnly, json, async (req, res) => success(res, await data.createOrganization(req.body)));
+  router.post('/organizations', platformOnly, json, async (req, res) => {
+    const result = await data.createOrganization(req.body);
+    res.locals.auditOrganizationId = result.organization?.id;
+    return success(res, result);
+  });
   router.get('/organizations/:id', async (req, res) => success(res, req.query.view === 'summary'
     ? await data.organizationSummary(req.params.id) : await data.getOrganization(req.params.id)));
   router.get('/organizations/:id/records/:kind', async (req, res) =>
@@ -244,7 +284,11 @@ function createAdminRouter({
   });
   router.delete(teacherPath + '/:account', async (req, res) =>
     success(res, await data.updateTeacher(req.params.id, req.params.account, { status: 'archived' })));
-  router.post(studentPath, json, async (req, res) => success(res, await data.addStudent(req.params.id, req.body)));
+  router.post(studentPath, json, async (req, res) => {
+    const result = await data.addStudent(req.params.id, req.body);
+    res.locals.auditStudentId = result.student?.id;
+    return success(res, result);
+  });
   router.patch(studentPath + '/:student', json, async (req, res) =>
     success(res, await data.updateStudent(req.params.id, req.params.student, req.body)));
   router.delete(studentPath + '/:student', async (req, res) =>
@@ -258,12 +302,25 @@ function createAdminRouter({
     success(res, await homework.saveFeedback(req.params.id, req.params.student, req.body, req.admin.username)));
   router.post(homeworkPath + '/photos', uploadPhoto, async (req, res) => {
     if (!req.file) return failure(res, 400, 'INVALID_UPLOAD', '请选择要上传的图片。');
-    return success(res, await homework.uploadPhoto(req.params.id, req.params.student, req.query.date, req.file.buffer, req.admin.username));
+    return success(res, await homework.uploadAsset(req.params.id, req.params.student, req.query.date, req.file.buffer, req.admin.username));
+  });
+  router.post(homeworkPath + '/attachments', (req, res, next) => uploadAttachment(req, res, error => {
+    if (error?.code === 'LIMIT_FILE_SIZE') {
+      return failure(res, 413, 'INPUT_TOO_LARGE', '单个视频请控制在 30 MB 以内，文档请控制在 20 MB 以内。');
+    }
+    return next(error);
+  }), async (req, res) => {
+    if (!req.file) return failure(res, 400, 'INVALID_UPLOAD', '请选择要上传的视频或文档。');
+    const { kind, name } = req.body || {};
+    return success(res, await homework.uploadAsset(req.params.id, req.params.student, req.query.date, req.file.buffer,
+      req.admin.username, { kind, name }));
   });
   router.get(homeworkPath + '/photos/:photo', async (req, res, next) => {
     const result = await homework.openPhoto(req.params.id, req.params.student, req.query.date, req.params.photo, req.admin.username);
-    res.type(result.mime).set('Referrer-Policy', 'no-referrer');
-    return res.sendFile(result.absolutePath, { cacheControl: false, acceptRanges: false, lastModified: false }, (error) => {
+    res.set('Referrer-Policy', 'no-referrer');
+    if (req.query.poster === '1') return sendHomeworkPoster(res, result);
+    applyAttachmentHeaders(res, result);
+    return res.sendFile(result.absolutePath, { cacheControl: false, acceptRanges: result.kind === 'video', lastModified: false }, (error) => {
       if (error) next(error);
     });
   });
@@ -278,8 +335,11 @@ function createAdminRouter({
     }
     return success(res, await data.configureEnrollmentCode(req.params.id, req.params.type, req.body));
   });
-  router.patch('/organizations/:id/enrollment-requests/:request', json, async (req, res) =>
-    success(res, await data.resolveEnrollmentRequest(req.params.id, req.params.request, req.body)));
+  router.patch('/organizations/:id/enrollment-requests/:request', json, async (req, res) => {
+    const result = await data.resolveEnrollmentRequest(req.params.id, req.params.request, req.body);
+    res.locals.auditStudentId = result.studentId;
+    return success(res, result);
+  });
   router.delete(studentPath + '/:student/parents/:parent', async (req, res) =>
     success(res, await data.unlinkParent(req.params.id, req.params.student, req.params.parent)));
   router.delete('/organizations/:id/parents/:parent', async (req, res) =>

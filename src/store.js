@@ -6,7 +6,7 @@ const { closeSync, mkdirSync, openSync } = require('node:fs');
 const { dirname } = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { defaultAdminMenuKeys } = require('./admin-menus');
-const { recordId } = require('./business-database');
+const { recordId, collections: businessCollections } = require('./business-database');
 const { contacts } = require('./enrollment');
 const { storyToolKey, idiomStoryToolKey } = require('./story-library');
 const { fail } = require('./validation');
@@ -74,6 +74,8 @@ const collections = new Map([
   ['mmw_students', {
     active: "json_extract(body, '$.active')",
     teacherOpenid: "json_extract(body, '$.teacherOpenid')",
+    teacherOpenids: `CASE WHEN json_type(body, '$.teacherOpenids') = 'array' THEN json_extract(body, '$.teacherOpenids')
+      ELSE json_array(json_extract(body, '$.teacherOpenid')) END`,
   }],
   ['mmw_days', {
     studentId: "json_extract(body, '$.studentId')",
@@ -550,6 +552,7 @@ const or = Symbol('or');
 const lt = Symbol('lt');
 const gte = Symbol('gte');
 const lte = Symbol('lte');
+const includes = Symbol('includes');
 const rangeComparisons = [[lt, '<'], [gte, '>='], [lte, '<=']];
 const command = Object.freeze({
   and: (criteria) => ({ [and]: criteria }),
@@ -557,6 +560,7 @@ const command = Object.freeze({
   lt: (value) => ({ [lt]: value }),
   gte: (value) => ({ [gte]: value }),
   lte: (value) => ({ [lte]: value }),
+  includes: (value) => ({ [includes]: value }),
 });
 
 function textKey(value, label, maximum = 128) {
@@ -602,6 +606,10 @@ function whereSql(name, criterion, bindings) {
     const column = fieldExpression(name, field);
     if (value === null) return column + ' IS NULL';
     if (value && typeof value === 'object') {
+      if (Object.hasOwn(value, includes)) {
+        bindings.push(parameter(value[includes]));
+        return 'EXISTS (SELECT 1 FROM json_each(' + column + ') WHERE value = ?)';
+      }
       const comparison = rangeComparisons.find(([operator]) => Object.hasOwn(value, operator));
       if (comparison) {
         const [operator, sql] = comparison;
@@ -772,6 +780,18 @@ function openStore({ filename, now = Date.now }) {
     ${membershipAccounts} AND account.id = buyer.value
     WHERE organization.archived_at IS NULL AND ${enabledMembershipAccount} AND ${teacherMembershipAccount}
     ORDER BY organizationName, organizationId
+  `);
+  const auditAccountCandidates = connection.prepare(`
+    SELECT DISTINCT account.id AS openid
+    FROM organizations AS organization ${membershipAccounts}
+    WHERE organization.archived_at IS NULL AND ${enabledMembershipAccount}
+      AND (${parentMembershipAccount} OR (${teacherMembershipAccount}))
+  `);
+  const auditOrganizationName = connection.prepare('SELECT name FROM organizations WHERE id = ?');
+  const auditOrganizationNames = connection.prepare(`
+    SELECT organization.id, organization.name FROM json_each(?) AS requested
+    JOIN organizations AS organization ON organization.id = requested.value
+    WHERE organization.archived_at IS NULL
   `);
   const readGrantParentStudents = prepareParentStudents(`
     organizations AS organization ${membershipAccounts}
@@ -1129,6 +1149,35 @@ function openStore({ filename, now = Date.now }) {
     listOrganizationsFor: (openid) => schedule(() => {
       textKey(openid, '微信账号标识');
       return organizationsFor.all(openid).map(plain);
+    }),
+    findAuditWechatBindings: (references, referenceFor) => schedule(() => {
+      const matches = new Map();
+      for (const candidate of auditAccountCandidates.iterate()) {
+        const reference = referenceFor(candidate.openid);
+        if (references.has(reference)) matches.set(candidate.openid, reference);
+        if (matches.size === references.size) break;
+      }
+      const bindings = new Map();
+      if (!matches.size) return bindings;
+      const openids = JSON.stringify([...matches.keys()]);
+      for (const { openid, id, name, organizationId, organizationName } of readOrderStudents.all(openids)) {
+        const reference = matches.get(openid);
+        if (!bindings.has(reference)) bindings.set(reference, []);
+        bindings.get(reference).push({ role: 'parent', studentId: id, studentName: name, organizationId, organizationName });
+      }
+      for (const { openid, name, organizationId, organizationName } of readOrderTeachers.all(openids)) {
+        const reference = matches.get(openid);
+        if (!bindings.has(reference)) bindings.set(reference, []);
+        bindings.get(reference).push({ role: 'teacher', name, organizationId, organizationName });
+      }
+      return bindings;
+    }),
+    readAuditOrganizationNames: (ids) => schedule(() => auditOrganizationNames.all(JSON.stringify(ids)).map(plain)),
+    readAuditSubject: (organization, studentId) => schedule(() => {
+      const organizationName = auditOrganizationName.get(organization)?.name ?? null;
+      const student = studentId && readDocument.get(organization, businessCollections.students, studentId);
+      const studentName = student ? JSON.parse(student.body).name : null;
+      return { organizationId: organization, organizationName, studentId, studentName };
     }),
     findInviteOrganization: (token) => schedule(() =>
       typeof token === 'string' && token.length > 0 && token.length <= 128

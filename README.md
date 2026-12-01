@@ -31,7 +31,7 @@
 1. 在服务器安装 **Node.js 24 LTS**。本项目最低支持 Node.js 22.15，使用 Node 自带的 SQLite。Linux 与 Windows 都可运行。将项目文件上传到宝塔服务器的项目目录，在该目录执行 `npm ci --omit=dev`。
 2. 将 `.env.example` 复制为 `.env`。填写同一微信小程序的 `WX_APPID` 和 `WX_APP_SECRET`，把 `PUBLIC_ORIGIN` 改为面向小程序的实际 HTTPS 根域名。运行 `.env.example` 内的命令生成 `MEDIA_TICKET_KEY`。凭据只保存在服务器。
 3. 在宝塔的 Node 项目管理器或系统服务中使用项目目录作为工作目录，启动命令为 `npm start`。先用 `http://127.0.0.1:3000/healthz` 检查服务。提供商镜像未安装 Node 项目管理器时，也可使用可持续运行的系统服务运行同一命令。
-4. 在宝塔创建 HTTPS 站点，将访问转发到 `http://127.0.0.1:3000`。使用单个 Node 进程。代理允许至少 12 MiB 的请求体，并关闭对 `/api/v1/media/` URL 的访问日志和缓存。图片链接是临时访问凭证。站点的公开文件目录与 `DATA_DIR` 保持分离。
+4. 在宝塔创建 HTTPS 站点，将访问转发到 `http://127.0.0.1:3000`。使用单个 Node 进程。代理允许至少 12 MiB 的请求体，并关闭对 `/api/v1/media/` URL 的访问日志和缓存。媒体链接包含访问凭证。站点的公开文件目录与 `DATA_DIR` 保持分离。
 5. 在小程序项目 `miniprogram/config.js` 将生产 `PUBLIC_ORIGIN` 用于体验版 (`trial`) 和正式版 (`release`)。将生产 HTTPS 域名加入微信公众平台的 `request`、`uploadFile` 和 `downloadFile` 合法域名。开发版沿用本机和同一 Wi-Fi 的联调配置。 [微信网络文档](https://developers.weixin.qq.com/miniprogram/dev/framework/ability/network.html)
 
 Nginx 反向代理时可选用下列配置片段。宝塔已生成同类 `location` 时，在现有规则上调整；Windows 使用 IIS 等代理时，配置同等的反向代理和请求体大小即可。
@@ -56,12 +56,40 @@ location /admin-api/stories {
     proxy_pass http://127.0.0.1:3000;
 }
 
+location ~ ^/(?:api/v1/homework/attachments|admin-api/organizations/[^/]+/students/[^/]+/homework/attachments)$ {
+    client_max_body_size 32m;
+    proxy_pass http://127.0.0.1:3000;
+}
+
 location / {
     proxy_pass http://127.0.0.1:3000;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 }
 ```
+
+## 运行日志与网络安全协助
+
+`npm start` 在 `DATA_DIR/security-logs/` 按 UTC 日期记录小程序和管理后台 API 的访问及操作审计。每条日志含请求时间、路由模板、HTTP 方法、结果、来源 IP、可核实的源端口、目标域名与地址及已验证账号的代号。作业、反馈、餐食和日常等主要操作另记录操作名称，并按白名单提取日期、分页、业务状态、结果数量和已知错误码等摘要。账号代号由服务端密钥派生，办理依法调取时限授权人员核对。原始请求地址、请求及响应正文、Cookie、登录凭据、分享链接凭据和设备硬件标识不进入日志。
+
+每天首次成功写入时清理超过保留范围的审计文件，保留至少 190 天。这里只归档部署生效后的请求，业务发布和登记记录仍由原数据库保存。生产部署后验证新日志实际有写入且可正常清理，审计目录不得被站点公开访问。Windows 上核对目录 ACL，限制到运行账号及授权运维人员。
+
+生产 Caddy 直接接受已验证的客户端连接时，可在现有 `reverse_proxy` 中覆盖以下字段。目标地址按该服务实际公网地址填写。Node 端须保持仅监听环回地址，确认代理覆盖这两个字段后再设置 `SECURITY_TRUST_PROXY_METADATA=1` 并重启后端：
+
+```caddyfile
+reverse_proxy 127.0.0.1:3003 {
+    header_up X-Mmw-Client-Port {remote_port}
+    header_up X-Mmw-Target-Address 203.0.113.10
+}
+```
+
+生产验证时发起一次测试请求，确认日志中的来源与实际连接一致，再检查部署日期、保留规则和审计目录访问权限。若 HTTPS 入口还有 CDN 或其他上游代理，不用中间代理的端口替代用户源端口。
+
+小程序在「我的 → 联系我们」公示网络安全投诉举报渠道。安全管理负责人负责按实际来件受理、登记、核查、处置和反馈，记录接收时间、涉及页面、核查结果、措施及反馈时间。收到主管部门依法提出的要求后，由负责人核对来函单位及范围，按指定方式提供已留存的必要记录并登记交接情况。
+
+## 小程序详情分享
+
+餐食、日常、每周菜谱和作业完成反馈的新卡片可供未绑定机构的微信用户查看。分享凭证长期有效，仅允许读取指定记录的最新详情及当前附件。删除原记录后，卡片显示内容已删除。详情之外的页面继续按账号与机构权限访问。部署与重启时保留原 `MEDIA_TICKET_KEY`，已有卡片才能继续使用。
 
 ## 实用工具终身会员
 
@@ -102,7 +130,7 @@ TextIn 返回 `40102` 时，核对工作台提供的 App ID 与 Secret Code。�
 
 用超级管理员账号进入网页后台，新增机构后为机构管理员账号分配管理范围。打开机构的「登记码」后，教师、家长登记码自动生成并显示在卡片上。固定码可以长期使用，也可以停用或更换。取得真实小程序码需要对接微信服务。 [微信小程序码文档](https://developers.weixin.qq.com/miniprogram/dev/server/API/qrcode-link/qr-code/api_getunlimitedqrcode.html)
 
-教师扫码提交资料，审核启用后进入教师端。后台也可以先建教师档案，再在审核时关联到提交申请的微信账号。首次家长登记由机构核对，选定已有学生或核实新生后，后台审核即完成绑定。一位家长可以绑定同机构的多个孩子，一个孩子也可以绑定多位家长。尚未分配的学生在绑定生效时如只有一名启用教师会自动分配，其余由后台处理。
+教师扫码提交资料，审核启用后进入教师端。后台也可以先建教师档案，再在审核时关联到提交申请的微信账号。首次家长登记由机构核对，选定已有学生或核实新生后，后台审核即完成绑定。一位家长可以绑定同机构的多个孩子，一个孩子也可以绑定多位家长。新生审核通过后分配给本机构当时已启用的所有老师。已有的负责老师名单在追加家长绑定时保留。后台可在学生编辑或批量分配中调整名单，名单中的老师可查看作业并共同维护同一份每日完成反馈。
 
 超级管理员可以归档机构。归档后原登记码失效，小程序成员和机构管理员无法访问该机构。历史业务数据保留，同一机构编号可用于新建独立机构。
 
@@ -129,7 +157,10 @@ JSON 业务响应格式为 `{ "ok": true, "data": {} }` 或 `{ "ok": false, "err
 | `POST /api/v1/session` | 传 `{code}` 换取应用会话令牌，可带已加入的 `organizationId` 恢复所选机构 |
 | `POST /api/v1/actions` | 传 `{action, …参数}`，支持身份、登记、作业、反馈、动态及学生档案操作 |
 | `POST /api/v1/media` | 表单字段 `file` 上传图片，单张最多 8 MiB，返回 `{id,url}` |
-| `GET /api/v1/media/:ticket` | 通过短时票据读取图片，每次重新检查访问权限 |
+| `POST /api/v1/homework/attachments` | 表单字段 `file`、`kind`（`video` 或 `file`）、`name`。单个视频最多 30 MiB，单个文档最多 20 MiB |
+| `GET /api/v1/media/:ticket` | 通过短时票据读取媒体，每次重新检查访问权限 |
+
+作业视频的封面由后端从视频提取。依赖安装时会下载 FFmpeg 二进制。如部署主机单独安装了 FFmpeg，可通过 `FFMPEG_PATH` 指定可执行文件。
 
 业务 POST 使用 `Authorization: Bearer <token>`。机构内操作同时发送 `X-Organization-Id`，由服务端核验会话当前机构。登记使用 `enrollmentInspect`、`enrollmentSubmit` 和 `enrollmentList`。家长读取或提交孩子个人记录时带 `studentId`，后端核验此孩子的绑定关系。餐食、日常和每周菜谱向所属机构的成员开放。
 

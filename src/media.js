@@ -5,6 +5,7 @@ const { link, lstat, mkdir, unlink, writeFile } = require('node:fs/promises');
 const path = require('node:path');
 const { documentId, fail } = require('./validation');
 const { collections, getDocument, updateDocument } = require('./business-database');
+const { describeHomeworkAsset, inspectHomeworkAttachment } = require('./homework-attachment');
 
 const maxBytes = 8 * 1024 * 1024;
 const maxStoryAudioBytes = 24 * 1024 * 1024;
@@ -63,23 +64,20 @@ function isMp3(buffer) {
   return second > 0 && offset + first + second <= buffer.length;
 }
 
-function mediaTickets({ origin, secret, now, purpose, lifetime, endpoint }) {
+function sealedPayloads(secret, purpose) {
   const tokenPurpose = Buffer.from(purpose);
   const key = createHash('sha256').update(tokenPurpose).update(Buffer.from([0])).update(secret).digest();
 
-  function sign({ organizationId, openid, id }) {
-    if (!textIdentifier(organizationId) || !textIdentifier(openid)) throw new TypeError('媒体票据身份无效');
-    documentId(id);
+  function seal(parts) {
     const nonce = randomBytes(nonceSize);
     const cipher = createCipheriv('aes-256-gcm', key, nonce, { authTagLength: tagSize });
     cipher.setAAD(tokenPurpose);
-    const plain = JSON.stringify([organizationId, openid, id, now() + lifetime]);
+    const plain = JSON.stringify(parts);
     const ciphertext = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
-    const ticket = Buffer.concat([nonce, ciphertext, cipher.getAuthTag()]).toString('base64url');
-    return origin.origin + endpoint + ticket;
+    return Buffer.concat([nonce, ciphertext, cipher.getAuthTag()]).toString('base64url');
   }
 
-  function parseTicket(ticket) {
+  function open(ticket) {
     if (typeof ticket !== 'string' || !/^[a-zA-Z0-9_-]{40,1024}$/.test(ticket)) return null;
     try {
       const body = Buffer.from(ticket, 'base64url');
@@ -90,19 +88,32 @@ function mediaTickets({ origin, secret, now, purpose, lifetime, endpoint }) {
       const decipher = createDecipheriv('aes-256-gcm', key, nonce, { authTagLength: tagSize });
       decipher.setAAD(tokenPurpose);
       decipher.setAuthTag(tag);
-      const parts = JSON.parse(Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8'));
-      if (!Array.isArray(parts) || parts.length !== 4) return null;
-      const [organizationId, openid, id, expiresAt] = parts;
-      const current = now();
-      if (!textIdentifier(organizationId) || !textIdentifier(openid) ||
-          !Number.isSafeInteger(expiresAt) || expiresAt <= current || expiresAt > current + lifetime) {
-        return null;
-      }
-      documentId(id);
-      return { organizationId, openid, id };
+      return JSON.parse(Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8'));
     } catch {
       return null;
     }
+  }
+
+  return { seal, open };
+}
+
+function mediaTickets({ origin, secret, now, purpose, lifetime, endpoint }) {
+  const { seal, open } = sealedPayloads(secret, purpose);
+
+  function sign({ organizationId, openid, id }) {
+    if (!textIdentifier(organizationId) || !textIdentifier(openid)) throw new TypeError('媒体票据身份无效');
+    documentId(id);
+    return origin.origin + endpoint + seal([organizationId, openid, id, now() + lifetime]);
+  }
+
+  function parseTicket(ticket) {
+    const parts = open(ticket);
+    if (!Array.isArray(parts) || parts.length !== 4) return null;
+    const [organizationId, openid, id, expiresAt] = parts;
+    const current = now();
+    if (!textIdentifier(organizationId) || !textIdentifier(openid) || typeof id !== 'string' ||
+        !/^[a-f0-9]{32}$/.test(id) || !Number.isSafeInteger(expiresAt) || expiresAt <= current || expiresAt > current + lifetime) return null;
+    return { organizationId, openid, id };
   }
 
   return { sign, parseTicket };
@@ -122,6 +133,7 @@ function createMediaStorage({ directory, publicOrigin, secret, now = Date.now })
   const stories = mediaTickets({
     origin, secret, now, purpose: 'mmw private story media v1', lifetime: 3_600_000, endpoint: '/api/v1/stories/media/',
   });
+  const recordShares = sealedPayloads(secret, 'mmw public record share v1');
 
   async function photoPath({ organizationId, id }, create = false) {
     if (!textIdentifier(organizationId)) throw new TypeError('照片所属机构无效');
@@ -153,6 +165,12 @@ function createMediaStorage({ directory, publicOrigin, secret, now = Date.now })
     return { mime };
   }
 
+  async function writeHomeworkAttachment(reference, { kind, name }) {
+    const metadata = inspectHomeworkAttachment(kind, name, reference.buffer);
+    await writeAsset(reference);
+    return metadata;
+  }
+
   async function writeStoryAudio(reference) {
     if (reference.buffer?.length > maxStoryAudioBytes) fail('STORY_MEDIA_TOO_LARGE', '故事音频请控制在 24 MB 以内。');
     if (!isMp3(reference.buffer)) fail('INVALID_UPLOAD', '请选择有效的 MP3 故事音频。');
@@ -173,10 +191,13 @@ function createMediaStorage({ directory, publicOrigin, secret, now = Date.now })
   async function remove(reference) {
     const { target } = await photoPath(reference);
     await unlink(target);
+    await unlink(target + '.poster.jpg').catch(() => {});
   }
 
   return {
-    ...images, signStory: stories.sign, parseStoryTicket: stories.parseTicket, write, writeStoryAudio, resolve, remove,
+    recordShares,
+    sharedMediaUrl: (token, id) => origin.origin + '/api/v1/media/shared/' + token + '/' + id,
+    ...images, signStory: stories.sign, parseStoryTicket: stories.parseTicket, write, writeHomeworkAttachment, writeStoryAudio, resolve, remove,
   };
 }
 
@@ -186,7 +207,10 @@ function createMedia({ storage, db, organizationId }) {
     for (const id of ids) uploads.push(await getDocument(tx, collections.uploads, id));
     for (const upload of uploads) {
       if (!upload || upload.state !== 'ready' || !upload.mime) {
-        fail('INVALID_UPLOAD', '有照片尚未上传成功，请重新选择');
+        fail('INVALID_UPLOAD', '有附件尚未上传成功，请重新选择');
+      }
+      if (upload.attachment && linkType !== 'assignment' && linkType !== 'feedback') {
+        fail('INVALID_UPLOAD', '这个位置只支持上传照片。');
       }
       const sameRecord = upload.linkType === linkType && upload.linkId === linkId;
       const ownsUpload = upload.adminUpload
@@ -196,7 +220,7 @@ function createMedia({ storage, db, organizationId }) {
             : linkType === 'feedback' && upload.adminUpload.feedbackId === linkId)
         : actor.openid !== undefined && upload.ownerOpenid === actor.openid;
       if (!sameRecord && (upload.linkId || !ownsUpload)) {
-        fail('FORBIDDEN', '没有使用这张照片的权限');
+        fail('FORBIDDEN', '没有使用该附件的权限');
       }
     }
     for (let index = 0; index < uploads.length; index++) {
@@ -210,7 +234,7 @@ function createMedia({ storage, db, organizationId }) {
     return storage.sign({ organizationId, openid, id });
   }
 
-  async function read(records, openid, { reader = db, imageUrl = id => sign(id, openid) } = {}) {
+  async function read(records, openid, { reader = db, imageUrl = id => sign(id, openid), includeAttachments = false } = {}) {
     const ids = [...new Set(records.flatMap((record) => record.ids || []))];
     const uploads = new Map();
     for (const id of ids) {
@@ -219,8 +243,8 @@ function createMedia({ storage, db, organizationId }) {
     }
     return records.map((record) => (record.ids || []).filter((id) => {
       const upload = uploads.get(id);
-      return upload && upload.linkId === record.id && upload.linkType === record.type;
-    }).map((id) => ({ id, url: imageUrl(id) })));
+      return upload && (includeAttachments || !upload.attachment) && upload.linkId === record.id && upload.linkType === record.type;
+    }).map(id => describeHomeworkAsset(id, imageUrl(id), uploads.get(id).attachment)));
   }
 
   return { claim, read, sign };

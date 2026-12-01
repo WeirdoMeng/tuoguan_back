@@ -35,6 +35,7 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
   app.use('/admin-api', createAdminRouter({
     store, username: platform.username, passwordHash: await hashAdminPassword(platform.password),
     secure: false, origins: [], photoSolvingSettings: createPhotoSolvingSettings(photoSolvingDirectory), toolMembershipSettings,
+    securityLogQuery: async () => ({ items: [], nextCursor: null }),
   }));
   const server = app.listen(0, '127.0.0.1');
   t.after(() => new Promise((resolve) => server.close(resolve)));
@@ -82,6 +83,13 @@ test('机构后台权限按机构和菜单隔离，授权变更和停用对已�
   const { cookie: institutionCookie, data: session } = await request('POST', '/session', { body: institution });
   assert.deepEqual(session, {
     username: institution.username, role: 'institution', organizationIds: ['alpha'], menuKeys: ['personnel'],
+  });
+  await t.test('日志查询沿用超级管理员权限并禁止缓存', async () => {
+    await request('GET', '/security-logs', { status: 401 });
+    await request('GET', '/security-logs', { cookie: institutionCookie, status: 403 });
+    const result = await request('GET', '/security-logs', { cookie: platformCookie });
+    assert.deepEqual(result.data, { items: [], nextCursor: null });
+    assert.equal(result.cacheControl, 'private, no-store');
   });
   await t.test('会员订单仅向超级管理员开放，并按北京时间筛选、分页汇总', async () => {
     const path = '/tool-membership/orders';

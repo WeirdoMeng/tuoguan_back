@@ -60,8 +60,11 @@ function createFinanceRouter(options) {
   router.patch('/stages/:stage', json, async (req, res) =>
     reply(res, await finance.updateStage(req.params.id, req.params.stage, req.body, req.admin.username)));
   router.get('/students', async (req, res) => reply(res, await finance.listStudents(req.params.id, req.query)));
-  router.get('/students/:student/history', async (req, res) =>
-    reply(res, await finance.listHistory(req.params.id, req.params.student, req.query)));
+  router.get('/students/:student/history', async (req, res) => {
+    const result = await finance.listHistory(req.params.id, req.params.student, req.query);
+    res.locals.auditStudentId = req.params.student;
+    return reply(res, result);
+  });
   router.get('/stages/:stage/bills', async (req, res) =>
     reply(res, await finance.listBills(req.params.id, req.params.stage, req.query)));
   router.post('/stages/:stage/bills', json, async (req, res) =>
